@@ -540,7 +540,7 @@ namespace eval ::plugins::${plugin_name}::visualizer_settings {
             dui item config $page_to_show last_action_result -text $::plugins::visualizer_upload::settings(last_upload_result)
         }
         
-        # QR: See http://www.androwish.org/index.html/file?name=jni/zint/backend_tcl/demo/demo.tcl&ci=b68e63bacab3647f
+        # QR: See https://androwish.org/home/file?name=jni/zint/backend_tcl/demo/demo.tcl&ci=b68e63bacab3647f
         if { $last_id eq {} } {
             dui item hide $page_to_show browse*
             [namespace current]::qr_img blank

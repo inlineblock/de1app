@@ -273,7 +273,7 @@ proc vertical_slider {varname minval maxval x y x0 y0 x1 y1} {
 }
 
 # on android we track finger-down, instead of button-press, as it gives us lower latency by avoding having to distinguish a potential gesture from a tap
-# finger down gives a http://blog.tcl.tk/39474
+# finger down gives a https://wiki.tcl-lang.org/39474
 proc translate_coordinates_finger_down_x { x } {
 	return [dui::platform::translate_coordinates_finger_down_x $x]
 }
@@ -807,7 +807,7 @@ proc add_de1_image {args} {
 }
 
 
-# derivced from sample code at http://wiki.tcl.tk/17067
+# derivced from sample code at https://wiki.tcl-lang.org/17067
 #set widget_cnt 0
 proc add_de1_widget {args} {
 	return [dui add widget [lindex $args 1] [lindex $args 0] [lindex $args 2] [lindex $args 3] -tclcode [lindex $args 4] \

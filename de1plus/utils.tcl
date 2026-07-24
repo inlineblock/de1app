@@ -724,7 +724,7 @@ proc translation_langs {} {
 }
 
 # from wikipedia https://en.wikipedia.org/wiki/List_of_ISO_639-2_codes
-# converted UTF8 chars to unicode with http://ratfactor.com/utf-8-to-unicode to avoid problems with this source being loaded on Windows (where UTF8 is not the default).
+# converted UTF8 chars to unicode with https://ratfactor.com/tools/utf8esc to avoid problems with this source being loaded on Windows (where UTF8 is not the default).
 # new url: https://mothereff.in/js-escapes
 # note that "Arabic" is the descriptor for that language because can make the correct arabic text render with this same font.
 proc translation_langs_array {} {

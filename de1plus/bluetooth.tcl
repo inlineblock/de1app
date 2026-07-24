@@ -2576,7 +2576,7 @@ proc de1_ble_handler { event data } {
 					#ble_connect_to_de1
 				} elseif {$state eq "connected"} {
 
-					# testing "ble mtu" command http://www.androwish.org/index.html/info/d990702552f12a0a
+					# testing "ble mtu" command https://androwish.org/home/info/d990702552f12a0a
 					# set mtu [ble mtu $handle]
 					# ::bt::msg -NOTICE "DE1 BLE mtu is $mtu"
 					# set mtu1 [ble mtu $handle 4096]

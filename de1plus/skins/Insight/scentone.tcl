@@ -114,7 +114,7 @@ set slider_trough_color2 #f3f3f3
 
 
 
-# from http://www.iconarchive.com/show/shiny-smiley-icons-by-iconicon.html
+# from https://www.iconarchive.com/show/shiny-smiley-icons-by-iconicon.html
 lassign [metadata get espresso_enjoyment n_decimals min max bigincrement] n_dec min max biginc
 add_de1_text "describe_espresso" 80 360 -text [translate "Enjoyment"] -font Helv_8_bold -fill "#7f879a" -anchor "nw" -width [rescale_x_skin 1600] -justify "left"
 	add_de1_widget "describe_espresso" scale 300 450 {} -to $max -from $min -background #e4d1c1 -showvalue 0 -borderwidth 1 -bigincrement $biginc -resolution 1 -length [rescale_x_skin 1000]  -width [rescale_x_skin 150] -variable ::settings(espresso_enjoyment) -font Helv_15_bold -sliderlength [rescale_x_skin 125] -relief flat -command {} -foreground #FFFFFF -troughcolor $slider_trough_color1 -borderwidth 0  -highlightthickness 0 -orient horizontal 

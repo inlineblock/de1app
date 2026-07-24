@@ -1029,7 +1029,7 @@ add_de1_text "espresso espresso_zoomed" $column1_pos [expr {$pos_top + (0 * $spa
 	
 	if {$::settings(display_espresso_water_delta_number) == 1} {
 		add_de1_variable "espresso espresso_zoomed espresso_zoomed_temperature" $column3_pos [expr {$pos_top + (8 * $spacer)}] -justify left -anchor "ne" -font Helv_7 -fill $lightest -width [rescale_x_skin 520] -textvariable {[return_delta_temperature_measurement [diff_brew_temp_from_goal] ]} 
-		# thermometer widget from http://core.tcl.tk/bwidget/doc/bwidget/BWman/index.html
+		# thermometer widget from https://core.tcl-lang.org/bwidget/doc/bwidget/BWman/index.html
 	    add_de1_widget "espresso espresso_zoomed espresso_zoomed_temperature" ProgressBar 2390 [expr {$pos_top + (8.5 * $spacer)}] {} -width [rescale_x_skin 108] -height [rescale_x_skin 16] -type normal  -variable ::positive_diff_brew_temp_from_goal -fg #ff8888 -bg #FFFFFF -maximum 10 -borderwidth 1 -relief flat
 	}
 ##########################

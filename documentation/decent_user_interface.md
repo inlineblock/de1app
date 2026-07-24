@@ -2326,7 +2326,7 @@ invisible clickable area) or any of the shape values accepted by [dui add shape]
 
 **dui add graph**  _pages x y ?-option value ...?_
 
->Create a BLT graph widget and add it to the requested  _pages_  at [coordinates](#dui_coordinates)  _{x, y}_ . Returns the created command name. Non-DUI options are passed-through to the [BLT graph](http://blt.sourceforge.net/) command.
+>Create a BLT graph widget and add it to the requested  _pages_  at [coordinates](#dui_coordinates)  _{x, y}_ . Returns the created command name. Non-DUI options are passed-through to the [BLT graph](https://blt.sourceforge.net/) command.
 
 >Most configuration of BLT graphs is not done in the **dui add graph** command, but through subcommands of the created widget, so you need to get the reference to the graph widget. This is returned from the call, can be retrieved by DUI using the page and tag, or, if using page namespaces, from the `widgets` namespace array. Like this:
 

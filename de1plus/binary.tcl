@@ -8,7 +8,7 @@ package require de1_profile 2.0
 
 
 
-# from http://wiki.tcl.tk/12148
+# from https://wiki.tcl-lang.org/12148
 
 namespace eval fields {
    variable endianness ""
