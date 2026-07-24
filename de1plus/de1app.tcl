@@ -27,6 +27,22 @@ source "ios.tcl"
 # (skins/lib/plugins + top-level *.tcl) in the copy, overwrite-ONLY so user data
 # (settings.tdb, history/, profiles/, ...) is never touched. All catch-wrapped so
 # it can never wedge boot. $tag is only used to label stderr diagnostics.
+proc ::de1_copy_tree_for_reseed {source destination} {
+    if {[file isdirectory $source]} {
+        if {[catch {file mkdir $destination}]} {
+            return 0
+        }
+        foreach child [glob -nocomplain -directory $source -- *] {
+            if {![::de1_copy_tree_for_reseed \
+                    $child [file join $destination [file tail $child]]]} {
+                return 0
+            }
+        }
+        return 1
+    }
+    return [expr {![catch {file copy -force -- $source $destination}]}]
+}
+
 proc ::de1_redirect_data_root {bundle wdir tag} {
     set _done [file join $wdir ".complete"]
     set _firstrun 0
@@ -40,6 +56,29 @@ proc ::de1_redirect_data_root {bundle wdir tag} {
         if {[catch { file copy -- $bundle $_tmp } _err]} {
             catch { puts stderr "$tag: seed copy failed: $_err" }
         } else {
+            # Personal saver images are user data, not application assets. If a
+            # missing sentinel requires the writable tree to be reseeded, carry
+            # the protected user tree into the replacement before removing the
+            # old copy.
+            set _user_copy_ok 1
+            foreach _preserved_tree {user saver} {
+                set _user_src [file join $wdir $_preserved_tree]
+                set _user_dst [file join $_tmp $_preserved_tree]
+                if {[file exists $_user_src] &&
+                        ![::de1_copy_tree_for_reseed \
+                            $_user_src $_user_dst]} {
+                    set _user_copy_ok 0
+                    catch {
+                        puts stderr \
+                            "$tag: refusing reseed; could not preserve '$_preserved_tree'"
+                    }
+                    break
+                }
+            }
+            if {!$_user_copy_ok} {
+                catch { file delete -force -- $_tmp }
+                return ""
+            }
             catch { close [open [file join $_tmp ".complete"] w] }
             catch { file delete -force -- $wdir }
             catch { file rename -- $_tmp $wdir }

@@ -1111,6 +1111,7 @@ proc start_water {} {
 
 proc start_idle {} {
 	cancel_pending_maintenance
+	cancel_pending_sleep
 
 	msg -NOTICE "Tell DE1 to start to go IDLE (and stop whatever it is doing)"
 
@@ -1216,8 +1217,54 @@ proc start_schedIdle {} {
 
 
 
+proc complete_start_sleep {} {
+	unset -nocomplain ::start_sleep_after_id
+
+	if {[firmware_has_fan_sleep_bug] == 1} {
+		# john 1/15/2020 this is a bit of a hack to work around a firmware bug in 7C24F200 that has the fan turn on during sleep, if the fan threshold is set > 0
+		set_fan_temperature_threshold 0
+	}
+
+	change_screen_saver_img
+	stop_screen_saver_timer
+
+	#de1_cause_refill_now_if_level_low
+
+	msg -NOTICE "Tell DE1 to start to go to SLEEP (only send when idle)"
+	de1_send_state "go to sleep" $::de1_state(Sleep)
+
+	if {$::de1(scale_device_handle) != 0} {
+
+		scale_disable_lcd
+		if {$::settings(keep_scale_on) != 1} {
+			userdata_append "SCALE: decentscale : disconnect" [list after 1000 scale_disconnect_now] 0
+			popup [translate "Disconnecting from scale"]
+		}
+
+	}
+
+
+	if {!$::has_bluetooth} {
+		#after [expr {1000 * $::settings(water_max_time)}] {page_display_change "water" "off"}
+		after 200 [list update_de1_state "$::de1_state(GoingToSleep)\x0"]
+		after 800 [list update_de1_state "$::de1_state(Sleep)\x0"]
+	}
+
+	if {$::settings(lock_screen_during_screensaver) == 1} {
+		sdltk screensaver on
+	}
+}
+
+proc cancel_pending_sleep {} {
+	if {[info exists ::start_sleep_after_id]} {
+		catch {after cancel $::start_sleep_after_id}
+		unset -nocomplain ::start_sleep_after_id
+	}
+}
+
 proc start_sleep {} {
 	cancel_pending_maintenance
+	cancel_pending_sleep
 
 	# obsolete, now done in fw
 	#if {$::settings(refill_check_at_sleep) == 1} {
@@ -1225,12 +1272,6 @@ proc start_sleep {} {
 	#	start_refill_kit
 	#	return
 	#}
-
-
-	if {[firmware_has_fan_sleep_bug] == 1} {
-		# john 1/15/2020 this is a bit of a hack to work around a firmware bug in 7C24F200 that has the fan turn on during sleep, if the fan threshold is set > 0
-		set_fan_temperature_threshold 0
-	}
 
 
     if {[ifexists ::app_updating] == 1} {
@@ -1245,34 +1286,21 @@ proc start_sleep {} {
 		return
 	}
 
-	change_screen_saver_img
-	stop_screen_saver_timer
-
-	#de1_cause_refill_now_if_level_low
-
-	msg -NOTICE "Tell DE1 to start to go to SLEEP (only send when idle)"
-	de1_send_state "go to sleep" $::de1_state(Sleep)
-
-	if {$::de1(scale_device_handle) != 0} {
-
-		scale_disable_lcd
-		if {$::settings(keep_scale_on) != 1} {			
-			userdata_append "SCALE: decentscale : disconnect" [list after 1000 scale_disconnect_now] 0
-			popup [translate "Disconnecting from scale"]
-		}
-
+	# app_exit relies on the machine reaching Sleep before saver_page_onload
+	# closes Bluetooth and terminates the process. Preserve that ordering there.
+	if {[ifexists ::exit_app_on_sleep] == 1} {
+		complete_start_sleep
+		return
 	}
 
-	
-	if {!$::has_bluetooth} {
-		#after [expr {1000 * $::settings(water_max_time)}] {page_display_change "water" "off"}
-		after 200 [list update_de1_state "$::de1_state(GoingToSleep)\x0"]
-		after 800 [list update_de1_state "$::de1_state(Sleep)\x0"]
+	# The app remains alive on the saver page, so it does not need to wait for
+	# the DE1 state notification or scale shutdown. Make the visible transition
+	# first, then yield to Tk so the saver can draw before any BLE operation that
+	# may take time.
+	if {[ifexists ::de1(current_context)] ni {saver sleep}} {
+		page_display_change $::de1(current_context) "saver"
 	}
-
-	if {$::settings(lock_screen_during_screensaver) == 1} {
-		sdltk screensaver on
-	}
+	set ::start_sleep_after_id [after idle complete_start_sleep]
 }
 
 proc check_if_steam_clogged {} {

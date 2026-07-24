@@ -2155,6 +2155,11 @@ proc ble_connect_to_de1 {} {
 	::bt::msg -NOTICE "ble_connect_to_de1"
 	#return
 
+	if {[ifexists ::de1(disable_de1_reconnect)] == 1} {
+		::bt::msg -NOTICE "DE1 connection is temporarily disabled"
+		return 0
+	}
+
 	if {!$::has_bluetooth} {
 		::bt::msg -DEBUG "simulated DE1 connection"
 		set ::de1(connect_time) [clock seconds]
@@ -3357,11 +3362,51 @@ proc calibration_ble_received {value} {
 proc enable_de1_reconnect {} {
 	::bt::msg -NOTICE "enable_de1_reconnect"
 	set ::de1(disable_de1_reconnect) 0
-	ble_connect_to_de1
+	if {$::de1(device_handle) == 0 &&
+			$::currently_connecting_de1_handle == 0} {
+		ble_connect_to_de1
+	}
+}
+
+proc cancel_firmware_reconnect_schedule {} {
+	foreach timer_var {
+		::de1(firmware_reconnect_after_id)
+		::de1(firmware_exit_after_id)
+	} {
+		if {[info exists $timer_var]} {
+			catch {after cancel [set $timer_var]}
+			unset -nocomplain $timer_var
+		}
+	}
+}
+
+proc firmware_reconnect_timer_fired {} {
+	unset -nocomplain ::de1(firmware_reconnect_after_id)
+	enable_de1_reconnect
+}
+
+proc firmware_exit_timer_fired {} {
+	unset -nocomplain ::de1(firmware_exit_after_id)
+	app_exit
+}
+
+proc schedule_firmware_reconnect_after_update {} {
+	set pending_after_ids [after info]
+	if {![info exists ::de1(firmware_reconnect_after_id)] ||
+			$::de1(firmware_reconnect_after_id) ni $pending_after_ids} {
+		set ::de1(firmware_reconnect_after_id) \
+			[after 120000 firmware_reconnect_timer_fired]
+	}
+	if {![info exists ::de1(firmware_exit_after_id)] ||
+			$::de1(firmware_exit_after_id) ni $pending_after_ids} {
+		set ::de1(firmware_exit_after_id) \
+			[after 600000 firmware_exit_timer_fired]
+	}
 }
 
 proc disable_de1_reconnect {} {
 	::bt::msg -NOTICE "disable_de1_reconnect"
+	cancel_firmware_reconnect_schedule
 	set ::de1(disable_de1_reconnect) 1
 }
 

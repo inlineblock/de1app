@@ -417,6 +417,50 @@ proc random_saver_file {} {
 
     if {[info exists ::saver_files_cache] != 1} {
         set ::saver_files_cache {}
+
+        # Older releases stored personal images beside updater-owned savers.
+        # Migrate once per launch, then prefer the protected personal collection
+        # exclusively whenever it contains images.
+        if {![info exists ::custom_saver_migration_checked]} {
+            set ::custom_saver_migration_checked 1
+            if {[llength [info commands migrate_custom_saver_files]]} {
+                catch {migrate_custom_saver_files}
+            }
+        }
+
+        set custom_savers {}
+        if {[ifexists ::settings(screen_saver_change_interval) 1] != 0 &&
+                [llength [info commands user_saver_directory]]} {
+            set custom_root [user_saver_directory]
+            set custom_directories [list \
+                [file join $custom_root \
+                    "${::screen_size_width}x${::screen_size_height}"] \
+                [file join $custom_root unclassified] \
+                $custom_root]
+            foreach directory $custom_directories {
+                if {[file isdirectory $directory]} {
+                    lappend custom_savers {*}[
+                        saver_image_files_in_directory $directory
+                    ]
+                }
+            }
+            if {[llength $custom_savers] == 0 &&
+                    [file isdirectory $custom_root]} {
+                foreach directory [
+                    glob -nocomplain -type d -directory $custom_root -- *
+                ] {
+                    lappend custom_savers {*}[
+                        saver_image_files_in_directory $directory
+                    ]
+                }
+            }
+        }
+
+        set custom_savers [lsort -dictionary -unique $custom_savers]
+        if {[llength $custom_savers] > 0} {
+            set ::saver_files_cache $custom_savers
+            return [random_pick $::saver_files_cache]
+        }
  
         set savers {}
         catch {

@@ -485,6 +485,187 @@ proc data_directory {} {
     return [source_directory]
 }
 
+proc user_saver_directory {} {
+    return [file join [data_directory] user saver]
+}
+
+proc saver_image_files_in_directory {directory} {
+    set files {}
+    foreach pattern {
+        *.[Jj][Pp][Gg]
+        *.[Jj][Pp][Ee][Gg]
+        *.[Pp][Nn][Gg]
+    } {
+        lappend files {*}[
+            glob -nocomplain -type f -directory $directory -- $pattern
+        ]
+    }
+    return [lsort -dictionary -unique $files]
+}
+
+proc custom_saver_fingerprint {filename} {
+    if {![file exists $filename]} {
+        return ""
+    }
+    return [format %08x [zlib crc32 [read_binary_file $filename]]]
+}
+
+proc custom_saver_manifest_sha {filename} {
+    catch {package require sha256}
+    if {![llength [info commands ::sha2::sha256]]} {
+        return ""
+    }
+    if {[catch {
+        set sha [::sha2::sha256 -hex -filename $filename]
+    }]} {
+        return ""
+    }
+    return [string tolower $sha]
+}
+
+proc unique_user_saver_destination {directory filename source_fingerprint} {
+    set destination [file join $directory $filename]
+    if {![file exists $destination] ||
+            [custom_saver_fingerprint $destination] eq $source_fingerprint} {
+        return $destination
+    }
+
+    set root [file rootname $filename]
+    set extension [file extension $filename]
+    for {set suffix 2} {$suffix < 10000} {incr suffix} {
+        set destination [file join $directory "${root}-${suffix}${extension}"]
+        if {![file exists $destination] ||
+                [custom_saver_fingerprint $destination] eq \
+                    $source_fingerprint} {
+            return $destination
+        }
+    }
+    error "Could not find an available filename for '$filename'"
+}
+
+# Move personal saver images out of the updater-managed saver tree before any
+# manifest repair or generated-image cache invalidation can overwrite them.
+# Unknown paths are personal. A manifest-owned path is also personal when its
+# current content differs from the hash installed by the preceding release.
+proc migrate_custom_saver_files {{local_manifest ""} {remote_manifest ""}} {
+    if {$local_manifest eq ""} {
+        set local_manifest [string trim [
+            read_binary_file [file join [homedir] manifest.txt]
+        ]]
+        if {$local_manifest eq ""} {
+            set local_manifest [string trim [
+                read_binary_file [file join [homedir] manifest.tdb]
+            ]]
+        }
+    }
+
+    array set local_metadata {}
+    if {[llength $local_manifest] % 4 == 0} {
+        foreach {filename filesize filemtime filesha} $local_manifest {
+            set local_metadata($filename) [
+                list $filesize $filemtime [string tolower $filesha]
+            ]
+        }
+    }
+
+    array set remote_path {}
+    if {[llength $remote_manifest] % 4 == 0} {
+        foreach {filename filesize filemtime filesha} $remote_manifest {
+            set remote_path($filename) 1
+        }
+    }
+
+    set saver_root [file join [data_directory] saver]
+    if {![file isdirectory $saver_root]} {
+        return 0
+    }
+
+    set source_directories [list [list $saver_root unclassified]]
+    foreach directory [
+        glob -nocomplain -type d -directory $saver_root -- *
+    ] {
+        set resolution [file tail $directory]
+        if {[regexp {^[0-9]+x[0-9]+$} $resolution]} {
+            lappend source_directories [list $directory $resolution]
+        }
+    }
+
+    set moved 0
+    foreach source_spec $source_directories {
+        lassign $source_spec source_directory resolution
+        foreach source [saver_image_files_in_directory $source_directory] {
+            if {$resolution eq "unclassified"} {
+                set relative_path [file join saver [file tail $source]]
+            } else {
+                set relative_path [
+                    file join saver $resolution [file tail $source]
+                ]
+            }
+
+            set is_personal 0
+            if {[info exists local_metadata($relative_path)]} {
+                lassign $local_metadata($relative_path) \
+                    manifest_size manifest_mtime manifest_sha
+                if {[file size $source] != $manifest_size ||
+                        [file mtime $source] != $manifest_mtime} {
+                    set current_sha [custom_saver_manifest_sha $source]
+                    if {$current_sha ne ""} {
+                        set is_personal [expr {
+                            $current_sha ne $manifest_sha
+                        }]
+                    }
+                }
+            } elseif {![info exists remote_path($relative_path)]} {
+                set is_personal 1
+            }
+            if {!$is_personal} {
+                continue
+            }
+
+            set destination_directory [
+                file join [user_saver_directory] $resolution
+            ]
+            file mkdir $destination_directory
+            set source_fingerprint [custom_saver_fingerprint $source]
+            if {$source_fingerprint eq ""} {
+                error "Could not read custom saver '$source' for migration"
+            }
+            set destination [unique_user_saver_destination \
+                $destination_directory [file tail $source] \
+                $source_fingerprint]
+
+            if {[file exists $destination] &&
+                    [custom_saver_fingerprint $destination] eq \
+                        $source_fingerprint} {
+                file delete -- $source
+            } elseif {[catch {file rename -- $source $destination} err]} {
+                if {[catch {file copy -- $source $destination} copy_err] ||
+                        [custom_saver_fingerprint $destination] ne \
+                            $source_fingerprint} {
+                    catch {file delete -- $destination}
+                    catch {
+                        msg -ERROR \
+                            "Could not preserve custom saver '$source': $copy_err"
+                    }
+                    continue
+                }
+                file delete -- $source
+            }
+
+            incr moved
+            catch {
+                msg -NOTICE \
+                    "Moved custom saver '$relative_path' to '$destination'"
+            }
+        }
+    }
+
+    if {$moved > 0} {
+        unset -nocomplain ::saver_files_cache
+    }
+    return $moved
+}
+
 proc pause {time} {
     global pause_end
     after $time set pause_end 1
@@ -852,6 +1033,19 @@ proc start_app_update {} {
             msg -DEBUG "Now using manifest.tdb file.  Local [homedir]/manifest.tdb has [string length $local_manifest] bytes"
         }
 
+    }
+
+    # Saver images live in the historical app tree, but custom images are user
+    # data. Move unknown or locally modified images to the protected user tree
+    # before the manifest repair and cache invalidation stages run.
+    if {[catch {
+        migrate_custom_saver_files $local_manifest $remote_manifest
+    } migration_err]} {
+        msg -ERROR \
+            "Could not preserve custom saver images; aborting update: $migration_err"
+        set ::de1(app_update_button_label) [translate "Update failed"]
+        set ::app_updating 0
+        return -1
     }
 
     # load the local manifest into memory

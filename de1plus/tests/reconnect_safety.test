@@ -1,0 +1,120 @@
+package require tcltest 2
+namespace import ::tcltest::*
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+package provide de1_bluetooth 1.1
+package provide de1_device_scale 1.0
+package provide de1_logging 1.2
+
+namespace eval ::logging {
+    proc ble_log_enabled args {return 0}
+    proc default_logger args {}
+}
+
+proc ifexists {name {default ""}} {
+    upvar 1 $name value
+    if {[info exists value]} {
+        return $value
+    }
+    return $default
+}
+proc android_8_or_newer {} {return 0}
+proc update_de1_state args {
+    incr ::reconnect_sleep_updates
+}
+proc ble {args} {
+    lappend ::reconnect_ble_calls $args
+}
+
+set ::has_bluetooth 1
+set ::android 0
+set ::undroid 0
+
+source [file join $de1plus_dir de1_comms.tcl]
+source [file join $de1plus_dir bluetooth.tcl]
+
+test reconnect-central-gate-1.1 {the disabled flag blocks every DE1 connection entry path} -setup {
+    set ::reconnect_ble_calls {}
+    set ::de1(disable_de1_reconnect) 1
+} -body {
+    list [ble_connect_to_de1] $::reconnect_ble_calls
+} -result {0 {}}
+
+rename ble_connect_to_de1 ble_connect_to_de1_real_for_test
+proc ble_connect_to_de1 {} {
+    incr ::reconnect_connect_calls
+    return 1
+}
+
+test reconnect-lifecycle-1.1 {enable opens the disconnect-handler retry gate after firmware suppression} -setup {
+    cancel_firmware_reconnect_schedule
+    set ::reconnect_connect_calls 0
+    set ::reconnect_sleep_updates 0
+    set ::reconnect_ble_calls {}
+    set ::failed_attempt_count_connecting_to_de1 0
+    set ::successful_de1_connection_count 0
+    set ::currently_connecting_de1_handle first-handle
+    array set ::de1 {
+        device_handle first-handle
+        cmdstack {}
+        wrote 0
+    }
+    array set ::settings {max_ble_connect_attempts 10}
+    array set ::de1_state {Sleep 0}
+} -body {
+    disable_de1_reconnect
+    set disabled_value $::de1(disable_de1_reconnect)
+    de1_disconnect_handler first-handle
+    set while_disabled $::reconnect_connect_calls
+
+    enable_de1_reconnect
+    set enabled_value $::de1(disable_de1_reconnect)
+    set immediate_attempts $::reconnect_connect_calls
+
+    set ::de1(device_handle) second-handle
+    set ::currently_connecting_de1_handle second-handle
+    de1_disconnect_handler second-handle
+
+    list \
+        $disabled_value \
+        $while_disabled \
+        $enabled_value \
+        $immediate_attempts \
+        $::reconnect_connect_calls \
+        $::reconnect_sleep_updates
+} -result {1 0 0 1 2 0}
+
+test reconnect-enable-live-1.1 {a delayed enable cannot disconnect an already healthy handle} -setup {
+    set ::reconnect_connect_calls 0
+    set ::de1(device_handle) live-handle
+    set ::de1(disable_de1_reconnect) 1
+    set ::currently_connecting_de1_handle 0
+} -body {
+    enable_de1_reconnect
+    list $::de1(disable_de1_reconnect) $::reconnect_connect_calls
+} -result {0 0}
+
+test firmware-reconnect-schedule-1.1 {repeated page evaluation keeps one reconnect and one exit timer} -setup {
+    cancel_firmware_reconnect_schedule
+} -body {
+    schedule_firmware_reconnect_after_update
+    set first_ids [list \
+        $::de1(firmware_reconnect_after_id) \
+        $::de1(firmware_exit_after_id)]
+
+    schedule_firmware_reconnect_after_update
+    schedule_firmware_reconnect_after_update
+    set final_ids [list \
+        $::de1(firmware_reconnect_after_id) \
+        $::de1(firmware_exit_after_id)]
+
+    list \
+        [expr {$first_ids eq $final_ids}] \
+        [expr {[lindex $final_ids 0] in [after info]}] \
+        [expr {[lindex $final_ids 1] in [after info]}]
+} -cleanup {
+    cancel_firmware_reconnect_schedule
+} -result {1 1 1}
+
+cleanupTests
