@@ -37,6 +37,18 @@ proc read_test_source relative_path {
     return $contents
 }
 
+proc collect_source_files {directory extensions} {
+    set files {}
+    foreach path [glob -nocomplain -directory $directory *] {
+        if {[file isdirectory $path]} {
+            lappend files {*}[collect_source_files $path $extensions]
+        } elseif {[file extension $path] in $extensions} {
+            lappend files $path
+        }
+    }
+    return $files
+}
+
 proc load_test_proc {relative_path proc_name} {
     set source_text [read_test_source $relative_path]
     set start [string first "proc $proc_name" $source_text]
@@ -84,6 +96,52 @@ test autopair-has-no-unused-https-transport-1.1 {
         [string first {package require tls} $source_text] < 0
     }
 } -result 1
+
+test no-unexpected-plaintext-http-literals-1.1 {
+    app sources contain no plaintext HTTP URLs beyond explicit non-network identifiers and rejection fixtures
+} -body {
+    set plaintext_scheme "http:"
+    append plaintext_scheme "//"
+    set allowed_by_file [dict create \
+        updater.tcl [list "#set host \"${plaintext_scheme}10.0.1.200:8000\""] \
+        utils.tcl [list "#return \"${plaintext_scheme}localhost:8000\""] \
+        tests/security_safety.test [list \
+            "*${plaintext_scheme}visualizer.coffee/api/profile visualizer.coffee*" \
+            "*geturl_auth ${plaintext_scheme}decentespresso.com/support/api/login_test*"] \
+        doc/quickstart_one.html [list \
+            "*xmlns=\"${plaintext_scheme}www.w3.org/1999/xhtml\"*"]]
+
+    set offenders {}
+    set prefix_length [expr {[string length $::de1plus_dir] + 1}]
+    foreach filename [collect_source_files \
+            $::de1plus_dir {.tcl .test .html .md .txt .json .xml .plist .cfg .ini}] {
+        set relative_path [string range $filename $prefix_length end]
+        set channel [open $filename rb]
+        set contents [read $channel]
+        close $channel
+        set line_number 0
+        foreach line [split $contents \n] {
+            incr line_number
+            if {[string first $plaintext_scheme $line] < 0} {
+                continue
+            }
+            set allowed 0
+            if {[dict exists $allowed_by_file $relative_path]} {
+                set trimmed [string trim $line]
+                foreach pattern [dict get $allowed_by_file $relative_path] {
+                    if {[string match $pattern $trimmed]} {
+                        set allowed 1
+                        break
+                    }
+                }
+            }
+            if {!$allowed} {
+                lappend offenders "${relative_path}:${line_number}"
+            }
+        }
+    }
+    lsort $offenders
+} -result {}
 
 test verified-https-plugins-1.1 {
     HTTPS plugins cannot replace or unregister the process-wide TLS transport
