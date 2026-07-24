@@ -91,14 +91,23 @@ namespace eval ::plugins::${plugin_name} {
         
         set content [encoding convertto utf-8 $content]
 
-        http::register https 443 [list ::tls::socket -servername $settings(visualizer_url)]
-
-        set auth "Basic [binary encode base64 $settings(visualizer_username):$settings(visualizer_password)]"
         set boundary "--------[clock seconds]"
         set type "multipart/form-data, charset=utf-8, boundary=$boundary"
-        set headerl [list Authorization "$auth"]
 
         set url "https://$settings(visualizer_url)/$settings(visualizer_endpoint)"
+        if {[catch {
+            decent_require_https_url $url $settings(visualizer_url)
+            decent_register_https
+        } https_error]} {
+            msg "Visualizer upload blocked: $https_error"
+            set settings(last_upload_result) \
+                "[translate {Upload failed!}] $https_error"
+            plugins save_settings visualizer_upload
+            return {}
+        }
+
+        set auth "Basic [binary encode base64 $settings(visualizer_username):$settings(visualizer_password)]"
+        set headerl [list Authorization "$auth"]
 
         set contentHeader "Content-Disposition: form-data; name=\"file\"; filename=\"file.shot\"\r\nContent-Type: application/octet-stream\r\n"
         set body "--$boundary\r\n$contentHeader\r\n$content\r\n--$boundary--\r\n"
@@ -316,8 +325,16 @@ namespace eval ::plugins::${plugin_name} {
         set download_link [id_to_url $visualizer_id $url_type]
         msg "downloading url '$download_link'"
 
-        ::http::register https 443 ::tls::socket
-        tls::init -tls1 0 -ssl2 0 -ssl3 0 -tls1.1 0 -tls1.2 1 -servername $settings(visualizer_url) $settings(visualizer_url) 443
+        if {[catch {
+            decent_require_https_url $download_link $settings(visualizer_url)
+            decent_register_https
+        } https_error]} {
+            msg "Visualizer download blocked: $https_error"
+            dui say [translate "Download failed"]
+            set settings(last_download_result) \
+                "[translate {Download failed!}] $https_error"
+            return
+        }
         
         set headerl {}
         if {[has_credentials] && $url_type == "download_all_last_shared"} {
@@ -341,10 +358,6 @@ namespace eval ::plugins::${plugin_name} {
             return
         }
         
-        catch {
-            http::unregister https
-        }
-
         if { $status eq "ok" && $ncode == 200 } {
             if {[catch {
                 if { $url_type eq "download_all_last_shared" } {
@@ -388,14 +401,15 @@ namespace eval ::plugins::${plugin_name} {
         set profile {}
         msg "downloading profile url '$profile_url'"
 
-        ::http::register https 443 ::tls::socket
-        tls::init -tls1 0 -ssl2 0 -ssl3 0 -tls1.1 0 -tls1.2 1 -servername $settings(visualizer_url) $settings(visualizer_url) 443
-        
-        set headerl {}
-        if { [has_credentials] } {
-            set auth "Basic [binary encode base64 $settings(visualizer_username):$settings(visualizer_password)]"
-            set headerl [list Authorization "$auth"]
-            msg "Downloading with authorization"
+        if {[catch {
+            decent_require_https_url $profile_url $settings(visualizer_url)
+            decent_register_https
+        } https_error]} {
+            msg "Visualizer profile download blocked: $https_error"
+            dui say [translate "Profile download failed"]
+            set settings(last_download_result) \
+                "[translate {Profile download failed!}] $https_error"
+            return {}
         }
         
         if {[catch {

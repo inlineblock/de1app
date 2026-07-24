@@ -1,0 +1,701 @@
+package require tcltest 2
+namespace import ::tcltest::*
+testConstraint symlink [expr {$::tcl_platform(platform) ne "windows"}]
+testConstraint darwin [expr {$::tcl_platform(os) eq "Darwin"}]
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+package provide de1_logging 1.2
+package provide de1_machine 1.0
+package provide wibble 1.0
+
+proc msg args {}
+proc translate value {return $value}
+proc translate_toast value {return $value}
+proc info_page args {}
+proc popup args {}
+proc save_settings {} {}
+namespace eval ::logging {
+    proc log_error_result_opts_dict args {}
+}
+proc ifexists {name {default ""}} {
+    upvar 1 $name value
+    if {[info exists value]} {
+        return $value
+    }
+    return $default
+}
+proc zero_if_empty value {
+    if {$value eq ""} {return 0}
+    return $value
+}
+
+proc read_test_source relative_path {
+    set channel [open [file join $::de1plus_dir $relative_path] rb]
+    set contents [read $channel]
+    close $channel
+    return $contents
+}
+
+proc load_test_proc {relative_path proc_name} {
+    set source_text [read_test_source $relative_path]
+    set start [string first "proc $proc_name" $source_text]
+    if {$start < 0} {
+        error "Could not find proc $proc_name in $relative_path"
+    }
+    set command ""
+    foreach line [split [string range $source_text $start end] \n] {
+        append command $line \n
+        if {[info complete $command]} {
+            uplevel #0 $command
+            return
+        }
+    }
+    error "Incomplete proc $proc_name in $relative_path"
+}
+
+source [file join $de1plus_dir updater.tcl]
+
+test verified-https-entrypoints-1.1 {
+    updater and utility entrypoints install the shared verified HTTPS transport
+} -body {
+    set results {}
+    foreach filename {
+        appupdate.tcl
+        cline_appupdate.tcl
+        main.tcl
+    } {
+        set source_text [read_test_source $filename]
+        lappend results [expr {
+            [string first "decent_register_https" $source_text] >= 0 &&
+            ![regexp {http::register[[:space:]]+https[[:space:]]+443[[:space:]]+::tls::socket} $source_text]
+        }]
+    }
+    set results
+} -result {1 1 1}
+
+test autopair-has-no-unused-https-transport-1.1 {
+    the Bluetooth-only pairing utility does not install a global HTTPS handler
+} -body {
+    set source_text [read_test_source autopair_with_de1.tcl]
+    expr {
+        ![regexp {http::(register|unregister)[[:space:]]+https} $source_text] &&
+        [string first {package require http} $source_text] < 0 &&
+        [string first {package require tls} $source_text] < 0
+    }
+} -result 1
+
+test verified-https-plugins-1.1 {
+    HTTPS plugins cannot replace or unregister the process-wide TLS transport
+} -body {
+    set results {}
+    foreach filename {
+        plugins/visualizer_upload/plugin.tcl
+        plugins/log_upload/plugin.tcl
+        plugins/print_the_shot/plugin.tcl
+    } {
+        set source_text [read_test_source $filename]
+        lappend results [expr {
+            [string first "decent_register_https" $source_text] >= 0 &&
+            ![regexp {http::(register|unregister)[[:space:]]+https} $source_text] &&
+            [string first "tls::init" $source_text] < 0
+        }]
+    }
+    set results
+} -result {1 1 1}
+
+test verified-https-helper-1.1 {
+    the shared HTTPS transport fails closed and requires certificate validation
+} -body {
+    if {![llength [info commands decent_register_https]]} {
+        return 0
+    }
+    set body [info body decent_register_https]
+    expr {
+        [string first "package require tls 1.7.19" $body] >= 0 &&
+        [string first "-autoservername true" $body] >= 0 &&
+        [string first "-require true" $body] >= 0 &&
+        [string first "-cafile" $body] >= 0 &&
+        [string first "file exists" $body] >= 0
+    }
+} -result 1
+
+test verified-https-url-policy-1.1 {
+    sensitive follow-up URLs remain HTTPS and on the expected authority
+} -body {
+    if {![llength [info commands decent_require_https_url]]} {
+        return 0
+    }
+    list \
+        [expr {[decent_require_https_url \
+            https://visualizer.coffee/api/profile visualizer.coffee] eq \
+            "https://visualizer.coffee/api/profile"}] \
+        [catch {decent_require_https_url \
+            http://visualizer.coffee/api/profile visualizer.coffee}] \
+        [catch {decent_require_https_url \
+            https://evil.example/api/profile visualizer.coffee}] \
+        [catch {decent_require_https_url \
+            https://visualizer.coffee@evil.example/profile visualizer.coffee}]
+} -result {1 1 1 1}
+
+test update-manifest-validation-1.1 {
+    traversal paths and non-SHA256 staging names are rejected
+} -body {
+    if {![llength [info commands validate_update_manifest]]} {
+        return 0
+    }
+    set traversal [list ../escape.tcl 1 0 [string repeat a 64]]
+    set bad_sha [list safe/file.tcl 1 0 ../escape]
+    expr {
+        [catch {validate_update_manifest $traversal}] &&
+        [catch {validate_update_manifest $bad_sha}]
+    }
+} -result 1
+
+test update-manifest-validation-1.2 {
+    a well-formed relative manifest entry remains accepted
+} -body {
+    if {![llength [info commands validate_update_manifest]]} {
+        return 0
+    }
+    set manifest [list skins/default/file.tcl 12 123 [string repeat a 64]]
+    expr {![catch {validate_update_manifest $manifest}]}
+} -result 1
+
+test update-manifest-validation-1.3 {
+    oversized manifest paths are rejected before filesystem or URL processing
+} -body {
+    set long_name "[string repeat a 1025].tcl"
+    set manifest [list $long_name 12 123 [string repeat a 64]]
+    catch {validate_update_manifest $manifest}
+} -result 1
+
+test update-destination-confinement-1.1 {
+    updater destinations cannot escape the selected application root
+} -body {
+    if {![llength [info commands update_path_within_root]]} {
+        return 0
+    }
+    set root [file join [temporaryDirectory] update-root]
+    set safe [update_path_within_root $root skins/default/file.tcl]
+    list \
+        [catch {update_path_within_root $root ../../escape.tcl}] \
+        [string match "[file normalize $root]/*" $safe]
+} -result {1 1}
+
+test update-destination-confinement-1.2 {
+    portable path checks reject alternate separators and ambiguous components
+} -body {
+    set root [file join [temporaryDirectory] update-root]
+    list \
+        [catch {update_path_within_root $root {..\escape.tcl}}] \
+        [catch {update_path_within_root $root {safe//file.tcl}}] \
+        [catch {update_path_within_root $root {/absolute/file.tcl}}] \
+        [catch {update_path_within_root $root {C:\escape.tcl}}]
+} -result {1 1 1 1}
+
+test update-destination-confinement-1.3 {
+    an existing symlink inside the app tree cannot redirect an update outside it
+} -constraints symlink -setup {
+    set temp_dir [makeDirectory update-symlink-confinement]
+    set root [file join $temp_dir app]
+    set outside [file join $temp_dir outside]
+    file mkdir $root
+    file mkdir $outside
+    file link -symbolic [file join $root redirected] $outside
+} -body {
+    catch {update_path_within_root $root redirected/file.tcl}
+} -cleanup {
+    removeDirectory $temp_dir
+} -result 1
+
+test update-atomic-install-1.1 {
+    replacing an installed file uses an atomic same-directory rename
+} -setup {
+    set temp_dir [makeDirectory update-atomic-install]
+    set source_file [file join $temp_dir staged-file]
+    set destination_file [file join $temp_dir installed-file]
+    set channel [open $source_file w]
+    puts -nonewline $channel new
+    close $channel
+    set channel [open $destination_file w]
+    puts -nonewline $channel old
+    close $channel
+} -body {
+    if {![llength [info commands install_update_file_atomically]]} {
+        return 0
+    }
+    install_update_file_atomically $source_file $destination_file
+    set channel [open $destination_file r]
+    set contents [read $channel]
+    close $channel
+    list $contents \
+        [llength [glob -nocomplain "${destination_file}.update.*"]]
+} -cleanup {
+    removeDirectory $temp_dir
+} -result {new 0}
+
+test update-atomic-install-1.2 {
+    a failed staged copy leaves the previously installed file intact
+} -setup {
+    set temp_dir [makeDirectory update-atomic-install-failure]
+    set missing_source [file join $temp_dir missing]
+    set destination_file [file join $temp_dir installed-file]
+    set channel [open $destination_file w]
+    puts -nonewline $channel old
+    close $channel
+} -body {
+    if {![llength [info commands install_update_file_atomically]]} {
+        return 0
+    }
+    set failed [catch {
+        install_update_file_atomically $missing_source $destination_file
+    }]
+    set channel [open $destination_file r]
+    set contents [read $channel]
+    close $channel
+    list $failed $contents
+} -cleanup {
+    removeDirectory $temp_dir
+} -result {1 old}
+
+test update-metadata-commit-order-1.1 {
+    manifest and timestamp commit markers are atomic and timestamp is last
+} -body {
+    set body [info body run_app_update]
+    set manifest_write [string first \
+        {write_file_atomic "[homedir]/manifest.txt"} $body]
+    set timestamp_write [string first \
+        {write_file_atomic "[homedir]/timestamp.txt"} $body]
+    expr {$manifest_write >= 0 && $timestamp_write > $manifest_write}
+} -result 1
+
+test update-single-flight-1.1 {
+    a second update invocation exits before performing any update work
+} -setup {
+    set ::ios 0
+    set ::android 0
+    set ::app_updating 1
+    set ::security_timestamp_calls 0
+    array set ::de1 {app_update_button_label unchanged}
+    rename check_timestamp_for_app_update_available \
+        check_timestamp_for_app_update_available_security_real
+    proc check_timestamp_for_app_update_available args {
+        incr ::security_timestamp_calls
+        return -1
+    }
+} -body {
+    set result [start_app_update]
+    list $::security_timestamp_calls $::app_updating $result
+} -cleanup {
+    rename check_timestamp_for_app_update_available {}
+    rename check_timestamp_for_app_update_available_security_real \
+        check_timestamp_for_app_update_available
+    unset -nocomplain ::security_timestamp_calls
+} -result {0 1 0}
+
+test update-error-cleanup-1.1 {
+    an unexpected update error cannot strand the update or sleep-block flag
+} -setup {
+    set ::app_updating 0
+    array set ::de1 {app_update_button_label unchanged}
+    rename run_app_update run_app_update_security_real
+    proc run_app_update {} {
+        error "injected update failure"
+    }
+} -body {
+    set code [catch {start_app_update} result]
+    list $code $::app_updating $result
+} -cleanup {
+    rename run_app_update {}
+    rename run_app_update_security_real run_app_update
+} -result {0 0 -1}
+
+test update-timestamp-transport-1.1 {
+    synchronous update discovery uses HTTPS and rejects nonnumeric timestamps
+} -body {
+    set body [info body check_timestamp_for_app_update_available]
+    expr {
+        [string first {https://fast.decentespresso.com} $body] >= 0 &&
+        [string first {string is integer -strict} $body] >= 0
+    }
+} -result 1
+
+test update-timestamp-transport-1.2 {
+    asynchronous update discovery has the same HTTPS and input-validation rules
+} -body {
+    set request_body [info body check_timestamp_for_app_update_available_async]
+    set callback_body \
+        [info body check_timestamp_for_app_update_available_async_part2]
+    expr {
+        [string first {https://fast.decentespresso.com} $request_body] >= 0 &&
+        [string first {string is integer -strict} $callback_body] >= 0
+    }
+} -result 1
+
+test update-timestamp-transport-1.3 {
+    malformed asynchronous timestamp data is rejected without starting an update
+} -setup {
+    set ::settings(app_auto_update) 0
+    set ::security_start_update_calls 0
+    rename start_app_update start_app_update_security_real
+    proc start_app_update {} {incr ::security_start_update_calls}
+} -body {
+    list [check_timestamp_for_app_update_available_async_part2 malformed] \
+        $::security_start_update_calls
+} -cleanup {
+    rename start_app_update {}
+    rename start_app_update_security_real start_app_update
+} -result {-1 0}
+
+source [file join $de1plus_dir plugins.tcl]
+
+test disabled-plugin-isolation-1.1 {
+    application startup does not execute a disabled plugin's top-level code
+} -setup {
+    set temp_dir [makeDirectory disabled-plugin-isolation]
+    set old_home [ifexists ::home]
+    set had_home [info exists ::home]
+    set old_data_home [ifexists ::data_home]
+    set had_data_home [info exists ::data_home]
+    set ::home $temp_dir
+    set ::data_home $temp_dir
+    set plugin_dir [file join $temp_dir plugins disabled_test]
+    file mkdir $plugin_dir
+    set channel [open [file join $plugin_dir plugin.tcl] w]
+    puts $channel {set ::disabled_plugin_executed 1}
+    puts $channel {namespace eval ::plugins::disabled_test {variable version 1.0}}
+    close $channel
+    set ::disabled_plugin_executed 0
+    set ::settings(enabled_plugins) {}
+} -body {
+    plugins init
+    set ::disabled_plugin_executed
+} -cleanup {
+    catch {namespace delete ::plugins::disabled_test}
+    if {$had_home} {
+        set ::home $old_home
+    } else {
+        unset -nocomplain ::home
+    }
+    if {$had_data_home} {
+        set ::data_home $old_data_home
+    } else {
+        unset -nocomplain ::data_home
+    }
+    removeDirectory $temp_dir
+} -result 0
+
+test enabled-plugin-loading-1.1 {
+    an explicitly enabled plugin still executes and runs its main entrypoint
+} -setup {
+    set temp_dir [makeDirectory enabled-plugin-loading]
+    set old_home [ifexists ::home]
+    set had_home [info exists ::home]
+    set old_data_home [ifexists ::data_home]
+    set had_data_home [info exists ::data_home]
+    set ::home $temp_dir
+    set ::data_home $temp_dir
+    set plugin_dir [file join $temp_dir plugins enabled_test]
+    file mkdir $plugin_dir
+    set channel [open [file join $plugin_dir plugin.tcl] w]
+    puts $channel {set ::enabled_plugin_sourced 1}
+    puts $channel {namespace eval ::plugins::enabled_test {variable version 1.0}}
+    puts $channel {proc ::plugins::enabled_test::main {} {set ::enabled_plugin_main 1}}
+    close $channel
+    set ::enabled_plugin_sourced 0
+    set ::enabled_plugin_main 0
+    set ::settings(enabled_plugins) {enabled_test}
+} -body {
+    plugins init
+    list $::enabled_plugin_sourced $::enabled_plugin_main
+} -cleanup {
+    catch {namespace delete ::plugins::enabled_test}
+    if {$had_home} {
+        set ::home $old_home
+    } else {
+        unset -nocomplain ::home
+    }
+    if {$had_data_home} {
+        set ::data_home $old_data_home
+    } else {
+        unset -nocomplain ::data_home
+    }
+    removeDirectory $temp_dir
+} -result {1 1}
+
+load_test_proc vars.tcl hide_unhide_toggle_profile
+
+test corrupt-profile-recovery-1.1 {
+    corrupt profile toggling reports the supplied filename without another error
+} -setup {
+    rename read_binary_file read_binary_file_security_real
+    proc read_binary_file filename {return {unrelated value}}
+} -body {
+    catch {hide_unhide_toggle_profile /tmp/corrupt-profile.tcl} error_text
+} -cleanup {
+    rename read_binary_file {}
+    rename read_binary_file_security_real read_binary_file
+} -result 0
+
+namespace eval ::wibble {
+    variable response_count 0
+    variable last_response {}
+    proc handle args {}
+    proc listen args {}
+    proc sendresponse response {
+        incr ::wibble::response_count
+        set ::wibble::last_response $response
+    }
+}
+proc ::tcl::dict::getnull {dictionary args} {
+    if {[dict exists $dictionary {*}$args]} {
+        return [dict get $dictionary {*}$args]
+    }
+    return {}
+}
+set security_dict_map [namespace ensemble configure dict -map]
+dict set security_dict_map getnull ::tcl::dict::getnull
+namespace ensemble configure dict -map $security_dict_map
+proc start_idle {} {incr ::security_idle_calls}
+proc start_sleep {} {incr ::security_sleep_calls}
+source [file join $de1plus_dir plugins web_api plugin.tcl]
+
+test web-api-single-response-1.1 {
+    a toggle request performs one action and emits exactly one response
+} -setup {
+    unset -nocomplain ::plugins::web_api::settings
+    array set ::plugins::web_api::settings {
+        webserver_magic_phrase allow
+        webserver_magic_phrase_confirm allow
+        webserver_port 8080
+        webserver_authentication_key secret
+    }
+    set ::de1(state) 0
+    set ::de1_num_state(0) Sleep
+    set ::wibble::response_count 0
+    set ::wibble::last_response {}
+    set ::security_idle_calls 0
+    set ::security_sleep_calls 0
+    ::plugins::web_api::main
+    set state [dict create request [dict create \
+        header [dict create authorization {Bearer secret}] \
+        query {} \
+        post ON]]
+} -body {
+    ::wibble::togglePower $state
+    list $::wibble::response_count \
+        $::security_idle_calls $::security_sleep_calls \
+        [dict get $::wibble::last_response header content-type ""] \
+        [dict get $::wibble::last_response header content-type charset]
+} -result {1 1 0 application/json utf-8}
+
+test web-api-query-token-rejected-1.1 {
+    bearer credentials in URLs are rejected so they cannot leak through logs
+} -setup {
+    set ::wibble::response_count 0
+    set ::wibble::last_response {}
+    set ::security_idle_calls 0
+    set state [dict create request [dict create \
+        header {} \
+        query [dict create auth [list auth secret] active [list active true]] \
+        post {}]]
+} -body {
+    ::wibble::togglePower $state
+    list $::wibble::response_count $::security_idle_calls \
+        [dict get $::wibble::last_response status]
+} -result {1 0 403}
+
+test web-api-invalid-toggle-1.1 {
+    a toggle without a valid target is rejected instead of reporting success
+} -setup {
+    set ::wibble::response_count 0
+    set ::wibble::last_response {}
+    set ::security_idle_calls 0
+    set ::security_sleep_calls 0
+    set state [dict create request [dict create \
+        header [dict create authorization {Bearer secret}] \
+        query {} \
+        post MAYBE]]
+} -body {
+    ::wibble::togglePower $state
+    list $::wibble::response_count $::security_idle_calls \
+        $::security_sleep_calls [dict get $::wibble::last_response status]
+} -result {1 0 0 400}
+
+load_test_proc utils.tcl decent_espresso_website_url
+load_test_proc utils.tcl geturl_auth
+load_test_proc utils.tcl web_browser
+
+test account-api-https-1.1 {
+    account API credentials are never dispatched over plaintext HTTP
+} -setup {
+    set ::security_http_calls {}
+    namespace eval ::http {}
+    foreach command {geturl data cleanup} {
+        if {[llength [info commands ::http::$command]]} {
+            rename ::http::$command ::http::${command}_security_real
+        }
+    }
+    proc ::http::geturl {url args} {
+        lappend ::security_http_calls [list $url {*}$args]
+        return security-token
+    }
+    proc ::http::data token {return ok}
+    proc ::http::cleanup token {}
+} -body {
+    set configured_url [decent_espresso_website_url]
+    set blocked [catch {
+        geturl_auth http://decentespresso.com/support/api/login_test \
+            user@example.test raw-password-marker
+    }]
+    list $configured_url $blocked [llength $::security_http_calls]
+} -cleanup {
+    foreach command {geturl data cleanup} {
+        rename ::http::$command {}
+        if {[llength [info commands ::http::${command}_security_real]]} {
+            rename ::http::${command}_security_real ::http::$command
+        }
+    }
+    unset -nocomplain ::security_http_calls
+} -result {https://decentespresso.com 1 0}
+
+test desktop-browser-command-injection-1.1 {
+    a URL is validated and never reparsed as Tcl or passed through a shell
+} -setup {
+    set ::android 0
+    set ::iwish 0
+    set ::security_browser_calls {}
+    set ::security_browser_injected 0
+    proc security_browser_probe {} {
+        set ::security_browser_injected 1
+    }
+    rename exec exec_security_real
+    proc exec args {
+        lappend ::security_browser_calls $args
+        return {}
+    }
+} -body {
+    set malicious_url \
+        {https://example.invalid/;security_browser_probe}
+    set code [catch {web_browser $malicious_url}]
+    list \
+        $code \
+        $::security_browser_injected \
+        [expr {$::security_browser_calls eq \
+            [list [list /usr/bin/open -u $malicious_url &]]}]
+} -cleanup {
+    rename exec {}
+    rename exec_security_real exec
+    rename security_browser_probe {}
+    unset -nocomplain ::security_browser_calls
+    unset -nocomplain ::security_browser_injected
+} -result {0 0 1}
+
+test desktop-browser-safe-launch-1.1 {
+    a valid macOS URL reaches the shell-free launcher as one exact argument
+} -constraints darwin -setup {
+    set ::android 0
+    set ::iwish 0
+    set ::security_browser_calls {}
+    rename exec exec_security_real
+    proc exec args {
+        lappend ::security_browser_calls $args
+        return {}
+    }
+} -body {
+    web_browser {https://example.invalid/path?value=a&other=b}
+    set ::security_browser_calls
+} -cleanup {
+    rename exec {}
+    rename exec_security_real exec
+    unset -nocomplain ::security_browser_calls
+} -result {{/usr/bin/open -u https://example.invalid/path?value=a&other=b &}}
+
+test desktop-browser-windows-launch-1.1 {
+    Windows uses a native launcher and preserves a metacharacter URL as one arg
+} -setup {
+    set ::android 0
+    set ::iwish 0
+    set ::security_browser_calls {}
+    set ::security_browser_injected 0
+    set ::security_saved_platform $::tcl_platform(platform)
+    set ::security_saved_os $::tcl_platform(os)
+    set ::tcl_platform(platform) windows
+    set ::tcl_platform(os) {Windows NT}
+    proc security_browser_probe {} {
+        set ::security_browser_injected 1
+    }
+    rename exec exec_security_real
+    proc exec args {
+        lappend ::security_browser_calls $args
+        return {}
+    }
+    rename auto_execok auto_execok_security_real
+    proc auto_execok command {
+        if {$command eq "rundll32.exe"} {
+            return C:/Windows/System32/rundll32.exe
+        }
+        return {}
+    }
+} -body {
+    set malicious_url \
+        {https://example.invalid/;security_browser_probe}
+    web_browser $malicious_url
+    list \
+        $::security_browser_injected \
+        [expr {$::security_browser_calls eq [list [list \
+            C:/Windows/System32/rundll32.exe \
+            url.dll,FileProtocolHandler $malicious_url &]]}]
+} -cleanup {
+    rename auto_execok {}
+    rename auto_execok_security_real auto_execok
+    rename exec {}
+    rename exec_security_real exec
+    rename security_browser_probe {}
+    set ::tcl_platform(platform) $::security_saved_platform
+    set ::tcl_platform(os) $::security_saved_os
+    unset -nocomplain ::security_saved_platform
+    unset -nocomplain ::security_saved_os
+    unset -nocomplain ::security_browser_calls
+    unset -nocomplain ::security_browser_injected
+} -result {0 1}
+
+load_test_proc skins/default/de1_skin_settings.tcl decent_login_show
+proc do_wifi_connection_test args {}
+proc fetch_decent_api path {return 0}
+proc page_to_show_when_off page {}
+
+test expired-login-clears-credentials-1.1 {
+    an expired account token clears the intended settings elements
+} -setup {
+    set ::de1(password_not_needed_string) password-not-needed
+    set ::settings(decent_login_email) user@example.test
+    set ::settings(decent_login_password) raw-password-marker
+    set ::settings(decent_login_password_encrypted) expired-token-marker
+    unset -nocomplain ::settings(decent_login_password)\]
+    unset -nocomplain ::settings(decent_login_password_encrypted)\]
+} -body {
+    decent_login_show
+    list \
+        $::settings(decent_login_password) \
+        $::settings(decent_login_password_encrypted) \
+        [info exists ::settings(decent_login_password)\]] \
+        [info exists ::settings(decent_login_password_encrypted)\]]
+} -cleanup {
+    unset -nocomplain ::settings(decent_login_password)\]
+    unset -nocomplain ::settings(decent_login_password_encrypted)\]
+} -result {{} {} 0 0}
+
+test login-token-not-logged-1.1 {
+    the reusable login reply is not interpolated into a log message
+} -body {
+    set source_text [
+        read_test_source skins/default/de1_skin_settings.tcl
+    ]
+    expr {
+        [string first {Login attempted, reply='$reply'} $source_text] < 0
+    }
+} -result 1
+
+cleanupTests

@@ -6,10 +6,6 @@ package require de1_utils
 #package require snit
 package require sha256
 package require crc32
-package require http 2.5
-package require tls 1.6
-::http::register https 443 ::tls::socket
-
 source de1_comms.tcl
 source bluetooth.tcl
 source utils.tcl

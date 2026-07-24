@@ -38,14 +38,8 @@ namespace eval ::plugins::${plugin_name} {
 
 	proc ::wibble::check_auth {state} {
 		set header_auth [dict getnull $state request header authorization]
-		set auth [dict getnull $state request query auth]
-		set auth [lindex $auth 1]
 
 		if {$header_auth eq "Bearer $::plugins::web_api::settings(webserver_authentication_key)"} {
-			return true
-		}
-
-		if {$auth eq $::plugins::web_api::settings(webserver_authentication_key)} {
 			return true
 		}
 
@@ -54,8 +48,9 @@ namespace eval ::plugins::${plugin_name} {
 
 	proc ::wibble::unauthorized {state} {
 		dict set response status 403
-		dict set state response header content-type "" {application/json charset utf-8}
-		dict set response content "{status: \"unauthorized\"}"
+		dict set response header content-type "" application/json
+		dict set response header content-type charset utf-8
+		dict set response content "{\"status\": \"unauthorized\"}"
 		sendresponse $response
 		return false;
 	}
@@ -81,7 +76,8 @@ namespace eval ::plugins::${plugin_name} {
 		msg -INFO web_api "Sending response: $content"
 
 		dict set response status 200
-		dict set state response header content-type "" {application/json charset utf-8}
+		dict set response header content-type "" application/json
+		dict set response header content-type charset utf-8
 		dict set response content "$content"
 		sendresponse $response
 	}
@@ -89,22 +85,39 @@ namespace eval ::plugins::${plugin_name} {
 	proc ::wibble::return_200_text {{content "ok"}} {
 
 		dict set response status 200
-		dict set state response header content-type "" {text/plain charset utf-8}
+		dict set response header content-type "" text/plain
+		dict set response header content-type charset utf-8
 		dict set response content "$content"
 		sendresponse $response
 	}
 
+	proc ::wibble::return_400_json {{message "invalid request"}} {
+		dict set response status 400
+		dict set response header content-type "" application/json
+		dict set response header content-type charset utf-8
+		dict set response content "{\"status\": \"error\", \"message\": \"$message\"}"
+		sendresponse $response
+	}
+
 	# Actions
+	proc ::wibble::powerOn {} {
+		msg -INFO web_api "Turning the machine on"
+		set ::plugins::web_api::recent_target_state true
+		start_idle
+	}
+
+	proc ::wibble::powerOff {} {
+		msg -INFO web_api "Turning the machine off"
+		set ::plugins::web_api::recent_target_state false
+		start_sleep
+	}
 
 	proc ::wibble::togglePowerOn {state} {
 		if { ![check_auth $state] } {
 			return;
 		}
 
-		msg -INFO web_api "Turning the machine on"
-		set ::plugins::web_api::recent_target_state true
-		start_idle
-
+		::wibble::powerOn
 		::wibble::return_200_json
 	}
 
@@ -112,11 +125,7 @@ namespace eval ::plugins::${plugin_name} {
 		if { ![check_auth $state] } {
 			return;
 		}
-		msg -INFO web_api "Turning the machine off"
-
-		set ::plugins::web_api::recent_target_state false
-		start_sleep
-
+		::wibble::powerOff
 		::wibble::return_200_json
 	}
 
@@ -131,11 +140,12 @@ namespace eval ::plugins::${plugin_name} {
 		set post_state [lindex [dict getnull $state request post] 0]
 
 		if {$target_state eq true || [string toupper $post_state] eq "ON"} {
-			::wibble::togglePowerOn $state
-		}
-
-		if {$target_state eq false || [string toupper $post_state] eq "OFF"} {
-			::wibble::togglePowerOff $state
+			::wibble::powerOn
+		} elseif {$target_state eq false || [string toupper $post_state] eq "OFF"} {
+			::wibble::powerOff
+		} else {
+			::wibble::return_400_json "active must be true, false, ON, or OFF"
+			return
 		}
 
 		::wibble::return_200_json

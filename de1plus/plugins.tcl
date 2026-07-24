@@ -290,13 +290,16 @@ namespace eval ::plugins {
     }
 
     proc init {} {
-        # Source all plugins
-        foreach plugin [plugins list] {
-            plugins peek $plugin
-        }
-
-        # start enabled plugins
+        # Plugin files are executable Tcl, not passive metadata. Source only
+        # explicitly enabled plugins; disabled third-party code must remain
+        # inert until the user enables it.
         foreach plugin $::settings(enabled_plugins) {
+            if {![plugins available $plugin]} {
+                msg -NOTICE [namespace current] \
+                    "not loading '$plugin': plugin is not installed"
+                continue
+            }
+            plugins peek $plugin
             plugins load $plugin
         }
     }

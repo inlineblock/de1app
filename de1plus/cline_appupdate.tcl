@@ -14,8 +14,8 @@ determine_if_android
 package require sha256
 package require crc32
 package require http 2.5
-package require tls 1.6
-::http::register https 443 ::tls::socket
+package require tls 1.7.19
+decent_register_https
 cd "[file dirname [info script]]/"
 set ::settings(logfile) "updatelog.txt"
 set debugcnt 0

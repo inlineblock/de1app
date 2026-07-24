@@ -1595,8 +1595,9 @@ proc decent_login_show {} {
 	if {[ifexists ::settings(decent_login_password_encrypted)] != ""} {
 		set result [fetch_decent_api "login_test"]
 		if {$result == "0"  || $result == ""} {
-			set ::settings(decent_login_password_encrypted)] ""
-			set ::settings(decent_login_password)] ""
+			set ::settings(decent_login_password_encrypted) ""
+			set ::settings(decent_login_password) ""
+			save_settings
 			return [info_page [translate "Your login no longer works, please re-enter your details."] [translate "Ok"] "decent_login"]
 		} else {
 			set ::settings(decent_login_password) $::de1(password_not_needed_string)
@@ -1650,7 +1651,7 @@ proc decent_login_save {} {
 	} elseif {[ifexists ::settings(decent_login_password)] != ""} {
 		set url "[decent_espresso_website_url]/support/api/login_test"
 		set reply [string trim [geturl_auth $url  $::settings(decent_login_email) $::settings(decent_login_password)]]
-		msg -INFO "Login attempted, reply='$reply'"
+		msg -INFO "Decent account login request completed"
 
 		if {$reply != "" && $reply != "0" && [string length $reply] > 4} {
 

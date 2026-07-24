@@ -330,6 +330,9 @@ proc decent_async_http_get {url cmd {timeout 30000}} {
     set token {}    
     ::http::config -useragent "mer454"
     set errcode [catch {
+        if {[string match -nocase {https://*} $url]} {
+            decent_register_https
+        }
         set token [::http::geturl $url -binary 1 -timeout $timeout -command httpHandlerCallback]
     }]
 
@@ -351,6 +354,9 @@ proc decent_http_get {url {timeout 30000}} {
 
     set body {}
     set token {}    
+    if {[string match -nocase {https://*} $url]} {
+        decent_register_https
+    }
     #catch {
         ::http::config -useragent "mer454"
         set token [::http::geturl $url -binary 1 -timeout $timeout]
@@ -402,6 +408,9 @@ proc decent_http_get_to_file {url fn {timeout 30000}} {
 
     if {[catch {package require TclCurl}]} {
         # Fallback to the old blocking http if libcurl is somehow unavailable.
+        if {[string match -nocase {https://*} $url]} {
+            decent_register_https
+        }
         set out [open $fn w]
         fconfigure $out -blocking 1 -translation binary
         ::http::config -useragent "mer454"
@@ -415,13 +424,19 @@ proc decent_http_get_to_file {url fn {timeout 30000}} {
     set ::_app_dl_last_update 0
     set hdl [curl::init]
     if {[catch {
+        set ca_file [file join [homedir] allcerts.pem]
+        if {![file exists $ca_file] || ![file isfile $ca_file]} {
+            error "HTTPS certificate bundle is missing: '$ca_file'"
+        }
         $hdl configure -url $url -file $fn -useragent "mer454" \
             -connecttimeout 20 -lowspeedlimit 1 -lowspeedtime 60 \
             -followlocation 1 -failonerror 1 \
-            -noprogress 0 -progressproc decent_http_progress
-        set _ca "[homedir]/allcerts.pem"
-        if {[file exists $_ca]} {
-            $hdl configure -sslverifypeer 1 -cainfo $_ca
+            -noprogress 0 -progressproc decent_http_progress \
+            -sslverifypeer 1 -sslverifyhost 2 -cainfo $ca_file
+        # Prevent an HTTPS download from following a redirect to plaintext. If
+        # an older TclCurl lacks this option, disable redirects entirely.
+        if {[catch {$hdl configure -redirprotocols https}]} {
+            $hdl configure -followlocation 0
         }
         $hdl perform
     } err]} {
@@ -474,6 +489,157 @@ proc source_directory {} {
 # homedir -- historical name for the CODE root. Kept as an exact alias of
 # source_directory so the ~230 code call sites need no change.
 proc homedir {} { return [source_directory] }
+
+# TclTLS 1.x does not validate server certificates unless both verification and
+# a trust store are supplied. Keep one process-wide HTTPS transport so plugins
+# cannot silently downgrade or remove the updater's certificate checks.
+proc decent_register_https {} {
+    package require http 2.5
+    # -autoservername was added in TclTLS 1.7.19. It supplies both SNI and the
+    # expected hostname used during certificate validation.
+    package require tls 1.7.19
+
+    set ca_file [file join [homedir] allcerts.pem]
+    if {![file exists $ca_file] || ![file isfile $ca_file]} {
+        error "HTTPS certificate bundle is missing: '$ca_file'"
+    }
+
+    ::http::register https 443 \
+        [list ::tls::socket -autoservername true -require true \
+            -cafile $ca_file]
+    return 1
+}
+
+proc decent_normalize_https_authority {authority} {
+    set authority [string tolower [string trim $authority]]
+    if {[string match *:443 $authority]} {
+        set authority [string range $authority 0 end-4]
+    }
+    return $authority
+}
+
+proc decent_require_https_url {url {expected_authority ""}} {
+    if {[regexp {[\x00-\x20\x7f]} $url] ||
+            ![regexp -nocase {^https://([^/?#]+)(?:[/?#]|$)} $url \
+                unused authority] ||
+            [string first @ $authority] >= 0} {
+        error "Refusing insecure or malformed HTTPS URL"
+    }
+
+    if {$expected_authority ne "" &&
+            [decent_normalize_https_authority $authority] ne
+            [decent_normalize_https_authority $expected_authority]} {
+        error "HTTPS URL authority '$authority' does not match '$expected_authority'"
+    }
+    return $url
+}
+
+proc validate_update_relative_path {filename} {
+    if {$filename eq "" || [string first "\x00" $filename] >= 0 ||
+            [regexp {[\r\n]} $filename]} {
+        error "Invalid empty or control-character update path"
+    }
+    if {[file pathtype $filename] ne "relative" ||
+            [regexp {^[A-Za-z]:} $filename]} {
+        error "Update path must be relative: '$filename'"
+    }
+
+    # Treat both slash styles as separators so a manifest cannot become unsafe
+    # when moved between Unix, Android, macOS, and Windows tooling.
+    set portable_path [string map {\\ /} $filename]
+    foreach component [split $portable_path /] {
+        if {$component in {"" . ..}} {
+            error "Unsafe update path component in '$filename'"
+        }
+    }
+    return 1
+}
+
+proc update_path_within_root {root filename} {
+    validate_update_relative_path $filename
+    set normalized_root [file normalize $root]
+    set normalized_path [file normalize [file join $normalized_root $filename]]
+
+    set compare_root $normalized_root
+    set compare_path $normalized_path
+    if {$::tcl_platform(platform) eq "windows"} {
+        set compare_root [string tolower $compare_root]
+        set compare_path [string tolower $compare_path]
+    }
+    set root_prefix "${compare_root}[file separator]"
+    if {[string first $root_prefix $compare_path] != 0} {
+        error "Update path escapes application root: '$filename'"
+    }
+    return $normalized_path
+}
+
+proc validate_update_manifest {manifest} {
+    if {[string length $manifest] > 67108864} {
+        error "Update manifest exceeds the 64 MiB safety limit"
+    }
+    if {$manifest eq "" || [catch {set manifest_length [llength $manifest]}] ||
+            $manifest_length == 0 || $manifest_length % 4 != 0} {
+        error "Update manifest is not a non-empty list of four-field entries"
+    }
+    if {$manifest_length > 400000} {
+        error "Update manifest contains more than 100000 files"
+    }
+
+    foreach {filename filesize filemtime filesha} $manifest {
+        if {[string length $filename] > 1024} {
+            error "Update path exceeds the 1024-character safety limit"
+        }
+        validate_update_relative_path $filename
+        if {![string is integer -strict $filesize] || $filesize < 0} {
+            error "Invalid update size for '$filename'"
+        }
+        if {![string is integer -strict $filemtime] || $filemtime < 0} {
+            error "Invalid update timestamp for '$filename'"
+        }
+        if {![regexp -nocase {^[0-9a-f]{64}$} $filesha]} {
+            error "Invalid SHA-256 for '$filename'"
+        }
+    }
+    return 1
+}
+
+proc install_update_file_atomically {source destination} {
+    set temporary "${destination}.update.[pid].[clock clicks]"
+    set source_channel ""
+    set temporary_channel ""
+    set code [catch {
+        # Copy beside the live destination, then rename on the same filesystem.
+        # A crash or failed copy therefore leaves the preceding installed file
+        # untouched instead of truncating it in place.
+        set source_channel [open $source rb]
+        set temporary_channel [open $temporary {WRONLY CREAT EXCL}]
+        fconfigure $source_channel -translation binary
+        fconfigure $temporary_channel -translation binary
+        fcopy $source_channel $temporary_channel
+        close $source_channel
+        set source_channel ""
+        close $temporary_channel
+        set temporary_channel ""
+        if {[file tail $destination] eq "ble_helper.bin"} {
+            file attributes $temporary -permission 0755
+        }
+        file rename -force -- $temporary $destination
+    } err options]
+
+    if {$source_channel ne ""} {
+        catch {close $source_channel}
+    }
+    if {$temporary_channel ne ""} {
+        catch {close $temporary_channel}
+    }
+    if {[file exists $temporary]} {
+        catch {file delete -- $temporary}
+    }
+    if {$code != 0} {
+        return -options $options $err
+    }
+    return 1
+}
 
 # data_directory -- the WRITABLE user-data root (settings, history, profiles,
 # godshots, logs, resized-image caches). On macOS/Android it equals
@@ -676,52 +842,9 @@ proc pause {time} {
 
 
 proc verify_decent_tls_certificate {} {
-
-    # disabled for now, but does currently work, so we always return true, and put the failure in the the log
-    # However: if we pinned updates to this SHA1 then people who did not update in a while, 
-    # and Decentespresso.com now had a new SSL cert, would get an error during updates.
-
-    return 1
-
-
-    catch {    
-        package require tls
-        msg -INFO "Using TLS version [tls::version]"
-
-        set channel [tls::socket decentespresso.com 443]
-        tls::handshake $channel
-
-        set status [tls::status $channel]
-        close $channel
-        
-        array set status_array $status
-        msg -INFO "TLS status: [array get status_array]"
-        #puts "subj: '[ifexists status_array(subject)]'"
-
-        #set sha1 [ifexists status_array(sha1_hash)]
-        #if {$sha1 == "CB23B4F32C08FAE212A39544837A8AD40D09F7FD"} {
-        #    msg -INFO "https cert matches what we expect, good"
-        #} else {
-        #    msg -ERROR "https does not match what we expect. Decent might have changed to a new SSL cert, or something bad is happening. SHA1 received='$sha1'"
-        #}
-    }
-
-    # the cert should be for the decentespress.com domain
-    if {[ifexists status_array(subject)] == {CN=*.decentespresso.com}} {
-        msg -INFO "Valid SSL cert found: '[ifexists status_array(subject)]'"
-        return 1
-    }
-
-
-    # disabled for now, but does currently work, so we always return true, and put the failure in the the log
-    # However: if we pinned updates to this SHA1 then people who did not update in a while, 
-    # and Decentespresso.com now had a new SSL cert, would get an error during updates.
-
-    return 0
-
-
-    # if the sha_1 hash on the certificate doesn't match what we expect, return the entire array of what we received from the https connection, optionally to display it to the user
-    return $status
+    # Retained for compatibility with older callers. Actual peer verification
+    # occurs during the HTTPS handshake configured by this shared transport.
+    return [decent_register_https]
 }
 
 proc schedule_app_update_check {} {
@@ -755,7 +878,7 @@ proc check_timestamp_for_app_update_available_async {} {
 
     set check_only [expr {![zero_if_empty [ifexists ::settings(app_auto_update)]]}]
 
-    set host "http://fast.decentespresso.com"
+    set host "https://fast.decentespresso.com"
     set progname "de1plus"
     if {[ifexists ::settings(app_updates_beta_enabled)] == 1} {
         set progname "de1beta"
@@ -796,7 +919,13 @@ proc check_timestamp_for_app_update_available_async_part2 { remote_timestamp_in 
         if {$check_only != 1} {
             set ::de1(app_update_button_label) [translate "Update"];             
         }
-
+        return -1
+    } elseif {![string is integer -strict $remote_timestamp] ||
+            $remote_timestamp < 0} {
+        msg -WARNING "invalid remote update timestamp"
+        if {$check_only != 1} {
+            set ::de1(app_update_button_label) [translate "Update"]
+        }
         return -1
     } elseif {$local_timestamp == $remote_timestamp} {
 
@@ -829,7 +958,7 @@ proc check_timestamp_for_app_update_available_async_part2 { remote_timestamp_in 
 
 proc check_timestamp_for_app_update_available { {check_only 0} } {
 
-    set host "http://fast.decentespresso.com"
+    set host "https://fast.decentespresso.com"
     set progname "de1plus"
     if {[ifexists ::settings(app_updates_beta_enabled)] == 1} {
         set progname "de1beta"
@@ -864,7 +993,13 @@ proc check_timestamp_for_app_update_available { {check_only 0} } {
         if {$check_only != 1} {
             set ::de1(app_update_button_label) [translate "Update"];             
         }
-
+        return -1
+    } elseif {![string is integer -strict $remote_timestamp] ||
+            $remote_timestamp < 0} {
+        msg -WARNING "invalid remote update timestamp"
+        if {$check_only != 1} {
+            set ::de1(app_update_button_label) [translate "Update"]
+        }
         return -1
     } elseif {$local_timestamp == $remote_timestamp} {
 
@@ -892,6 +1027,32 @@ proc check_timestamp_for_app_update_available { {check_only 0} } {
 }
 
 proc start_app_update {} {
+    if {[ifexists ::app_updating] == 1} {
+        catch {
+            msg -INFO "App is already updating, not going to run two processes"
+        }
+        return 0
+    }
+
+    set ::app_updating 1
+    try {
+        return [run_app_update]
+    } on error {err options} {
+        catch {
+            msg -ERROR "App update failed unexpectedly: $err"
+            ::logging::log_error_result_opts_dict $err $options
+        }
+        catch {
+            set ::de1(app_update_button_label) [translate "Update failed"]
+            update_onscreen_variables
+        }
+        return -1
+    } finally {
+        set ::app_updating 0
+    }
+}
+
+proc run_app_update {} {
 
     # On iOS the app is distributed through the App Store and cannot update
     # itself in place. Instead of attempting a download, show the message page
@@ -904,14 +1065,6 @@ proc start_app_update {} {
         }
         return
     }
-
-    if {[ifexists ::app_updating] == 1} {
-        catch {
-            msg -INFO "App is already updating, not going to run two processes"
-        }
-    }
-
-    set ::app_updating 1
 
     if {$::android == 1} {
         if {[borg networkinfo] == "none"} {
@@ -946,16 +1099,10 @@ proc start_app_update {} {
     set host2 "https://fast.decentespresso.com"
     #set host "http://10.0.1.200:8000"
 
-    set has_tls 0
-    catch {
-        package present tls
-        set has_tls 1
-    }    
-
-
-    if {$has_tls != 1} {
-        # undroid doesn't yet support https, so fallback to plain http in that case
-        set host "http://fast.decentespresso.com"
+    if {[catch {decent_register_https} tls_error]} {
+        msg -ERROR "Cannot securely connect to the update server: $tls_error"
+        set ::de1(app_update_button_label) [translate "Update failed"]
+        return -1
     }
 
     set progname "de1plus"
@@ -980,15 +1127,23 @@ proc start_app_update {} {
     }
 
     ##############################################################################################################
-    # get manifest both as raw TXT and as gzip compressed, to detect tampering 
+    # Fetch the compressed manifest. HTTPS authenticates it; compression only
+    # reduces transfer size and is not itself a tamper-detection mechanism.
     #set url_manifest "$host/download/sync/$progname/manifest.txt"
     set url_manifest_gz "$host2/download/sync/$progname/manifest.gz"
     set remote_manifest_gz {}
     set remote_manifest {}
+    set manifest_fetch_error ""
     catch {
         set remote_manifest_gz [decent_http_get $url_manifest_gz]
+        if {[string length $remote_manifest_gz] > 16777216} {
+            error "Compressed update manifest exceeds the 16 MiB safety limit"
+        }
         set remote_manifest [zlib gunzip $remote_manifest_gz]
-    }
+        if {[string length $remote_manifest] > 67108864} {
+            error "Update manifest exceeds the 64 MiB safety limit"
+        }
+    } manifest_fetch_error
     set remote_manifest_gunzip_length 0
     set remote_manifest_gunzip_parts_length -1
     catch {
@@ -1000,13 +1155,15 @@ proc start_app_update {} {
         msg -DEBUG "Length of gunzip remote manifest: $remote_manifest_gunzip_length % $remote_manifest_gunzip_parts_length"
     }
 
-    # test the remote manifest file to see that it is unmodiied and uncorrupted
+    # Validate every remote-controlled path and staging filename before using
+    # any manifest entry for filesystem access.
+    set manifest_error ""
     set errcode [catch {
-        foreach {filename filesize filemtime filesha} $remote_manifest {}
-    }]
+        validate_update_manifest $remote_manifest
+    } manifest_error]
     if {$errcode != 0 || $remote_manifest == "" || $remote_manifest_gunzip_parts_length != 0} {
         catch {
-            msg -ERROR "Corrupt manifest: '[string range $remote_manifest 0 500]'"
+            msg -ERROR "Corrupt manifest ($manifest_fetch_error $manifest_error): '[string range $remote_manifest 0 500]'"
         }
         set ::de1(app_update_button_label) [translate "Update failed"]; 
 
@@ -1035,6 +1192,15 @@ proc start_app_update {} {
 
     }
 
+    # A damaged local manifest is not authoritative. Ignore it and refetch the
+    # remotely validated files rather than allowing local paths outside the app
+    # tree to participate in update comparisons.
+    if {$local_manifest ne "" &&
+            [catch {validate_update_manifest $local_manifest} local_error]} {
+        msg -WARNING "Ignoring invalid local update manifest: $local_error"
+        set local_manifest {}
+    }
+
     # Saver images live in the historical app tree, but custom images are user
     # data. Move unknown or locally modified images to the protected user tree
     # before the manifest repair and cache invalidation stages run.
@@ -1052,10 +1218,12 @@ proc start_app_update {} {
     foreach {filename filesize filemtime filesha} $local_manifest {
         set filesize 0
         catch {
-            set filesize [file size "[homedir]/$filename"]
+            set local_path [update_path_within_root [homedir] $filename]
+            set filesize [file size $local_path]
         }
 
-        if {[file exists "[homedir]/$filename"] != 1} {
+        set local_path [update_path_within_root [homedir] $filename]
+        if {[file exists $local_path] != 1} {
             # force retrieval of any locally missing file by setting its SHA to zero
             catch {
                 msg -ERROR "Missing: $filename"
@@ -1120,7 +1288,7 @@ proc start_app_update {} {
 
         unset -nocomplain arr
         array set arr $v
-        set fn "$tmpdir/$arr(filesha)"
+        set fn [update_path_within_root $tmpdir $arr(filesha)]
         set url "$host/download/sync/$progname/[percent20encode $k]"
 
         # check to see if this file already exists from an aborted or partially failed app update
@@ -1224,8 +1392,8 @@ proc start_app_update {} {
     foreach {k v} [array get tofetch] {
         unset -nocomplain arr
         array set arr $v
-        set fn "$tmpdir/$arr(filesha)"
-        set dest "[homedir]/$k"
+        set fn [update_path_within_root $tmpdir $arr(filesha)]
+        set dest [update_path_within_root [homedir] $k]
 
         if {[file exists $fn] == 1} {
             set dirname [file dirname $dest]
@@ -1236,14 +1404,9 @@ proc start_app_update {} {
             msg -DEBUG "Moving $fn -> $dest"
             #file rename -force $fn $dest
 
-            # john 2-16-19 we copy instead of rename in case two files have an identical SHA (ie, identical content)
-            file copy -force $fn $dest
-
-            # the macOS CoreBluetooth helper (ble/bin/ble_helper.bin) must stay executable;
-            # downloads land mode 0644, after which ble.tcl rejects it as "unsupported".
-            if {[file tail $dest] eq "ble_helper.bin"} {
-                catch { file attributes $dest -permission 0755 }
-            }
+            # Copy through a same-directory temporary file so a crash cannot
+            # leave a partially overwritten Tcl script or executable helper.
+            install_update_file_atomically $fn $dest
 
             lappend files_to_delete $fn
             incr files_moved
@@ -1317,8 +1480,13 @@ proc start_app_update {} {
 
 
         # ok, all done.
-        write_file "[homedir]/timestamp.txt" $remote_timestamp
-        write_file "[homedir]/manifest.txt" $remote_manifest
+        # The timestamp is the commit marker. Write it only after the manifest
+        # is durably replaced so a restart never mistakes partial metadata for
+        # a completed update.
+        if {![write_file_atomic "[homedir]/manifest.txt" $remote_manifest] ||
+                ![write_file_atomic "[homedir]/timestamp.txt" $remote_timestamp]} {
+            error "Could not atomically commit update metadata"
+        }
         msg -NOTICE "successful update"
         unset -nocomplain ::de1(firmware_crc) 
 

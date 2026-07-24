@@ -17,8 +17,8 @@ determine_if_android
 package require sha256
 package require crc32
 package require http 2.5
-package require tls 1.6
-::http::register https 443 ::tls::socket
+package require tls 1.7.19
+decent_register_https
 set ::settings(logfile) "updatelog.txt"
 
 # always log app updates
@@ -153,4 +153,3 @@ if {$tk != ""} {
 	.hello configure -text "[ifexists ::de1(app_update_button_label)] Update app"
 
 }
-

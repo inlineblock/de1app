@@ -3205,7 +3205,7 @@ proc hide_unhide_toggle_profile {fn} {
 	}
 
 	if {[info exists thisprofile(profile_title)] != 1} {
-		msg -WARNING "Corrupt profile file to preview: '$d'"
+		msg -WARNING "Corrupt profile file to preview: '$fn'"
 		return
 	}
 

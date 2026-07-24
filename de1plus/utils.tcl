@@ -1917,6 +1917,7 @@ proc apk_install {path} {
 }
 
 proc web_browser {url} {
+    set url [decent_require_https_url $url]
     msg -INFO "Browser '$url'"
 	if { [ifexists ::iwish 0] } {
 		# iWish (iOS/iPadOS/simulator/Mac Catalyst): no `exec open` or Android
@@ -1926,9 +1927,13 @@ proc web_browser {url} {
 		#borg activity android.intent.action.VIEW $url text/html [list package com.android.chrome]
 		borg activity android.intent.action.VIEW $url text/html 
 	} elseif { $::tcl_platform(platform) eq "windows" } {
-		eval exec [auto_execok start] $url
+		set launcher [auto_execok rundll32.exe]
+		if {$launcher eq ""} {
+			error "Could not find the Windows URL launcher"
+		}
+		exec {*}$launcher url.dll,FileProtocolHandler $url &
 	} elseif { $::tcl_platform(os) eq "Darwin" } {
-		eval exec open $url
+		exec /usr/bin/open -u $url &
 	}		
 }
 
@@ -2812,10 +2817,12 @@ proc toggle_0_1 {in} {
 
 proc geturl_auth {url username password {postcontents {}} } {
     #puts "geturl_auth $url $username $password"
-    
+    set url [decent_require_https_url $url decentespresso.com]
+
     #set auth "Basic [base64::encode $username:$password]"
 	set res ""
 	catch {
+		decent_register_https
 
 		set auth "Basic [binary encode base64 $username:$password]"
 
@@ -2838,7 +2845,7 @@ proc geturl_auth {url username password {postcontents {}} } {
 proc decent_espresso_website_url {} {
     #return "http://localhost:8000"
 
-    return "http://decentespresso.com"
+    return "https://decentespresso.com"
 }
 
 proc number_of_preinfusion_steps {} {

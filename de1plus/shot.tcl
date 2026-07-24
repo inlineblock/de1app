@@ -6,6 +6,67 @@ package require json
 namespace eval ::shot {
     variable last {}
 
+    proc sensitive_setting_names {} {
+        return {
+            decent_login_password
+            decent_login_password_encrypted
+        }
+    }
+
+    proc setting_is_sensitive {name} {
+        expr {$name in [sensitive_setting_names]}
+    }
+
+    proc settings_for_history {} {
+        set result {}
+        foreach name [array names ::settings] {
+            if {![setting_is_sensitive $name]} {
+                lappend result $name $::settings($name)
+            }
+        }
+        return $result
+    }
+
+    proc redact_sensitive_values {content} {
+        regsub -all \
+            {Login attempted, reply='[^'\r\n]*'} \
+            $content \
+            {Login attempted, reply='[REDACTED]'} \
+            content
+
+        set replacements {}
+        foreach name [sensitive_setting_names] {
+            if {[info exists ::settings($name)] &&
+                    $::settings($name) ne ""} {
+                lappend replacements $::settings($name) {[REDACTED]}
+            }
+        }
+        if {[llength $replacements] > 0} {
+            return [string map $replacements $content]
+        }
+        return $content
+    }
+
+    proc redact_legacy_history_for_support {content} {
+        unset -nocomplain shot_record
+        if {[catch {array set shot_record $content}]} {
+            return \
+                {Malformed legacy shot omitted from support upload}
+        }
+
+        if {[info exists shot_record(settings)]} {
+            unset -nocomplain history_settings
+            if {![catch {
+                array set history_settings $shot_record(settings)
+            }]} {
+                foreach name [sensitive_setting_names] {
+                    unset -nocomplain history_settings($name)
+                }
+                set shot_record(settings) [array get history_settings]
+            }
+        }
+        return [redact_sensitive_values [array get shot_record]]
+    }
 
     proc format_timers_for_history {espresso_data_name} {
         upvar $espresso_data_name espresso_data
@@ -69,6 +130,9 @@ namespace eval ::shot {
         # format settings nicely so that it is easier to read and parse
         append espresso_data "settings {\n"
         foreach k [lsort -dictionary [array names ::settings]] {
+            if {[setting_is_sensitive $k]} {
+                continue
+            }
             set v $::settings($k)
             append espresso_data [subst {\t[list $k] [list $v]\n}]
         }
@@ -144,7 +208,7 @@ namespace eval ::shot {
         ]
 
         set app_data [huddle create \
-            settings [huddle create {*}[array get ::settings]] \
+            settings [huddle create {*}[settings_for_history]] \
             machine_state [huddle create {*}[array get ::de1]] \
         ]
 

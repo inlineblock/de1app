@@ -62,12 +62,38 @@ proc round_to_one_digits value {
     expr {round(10.0 * $value) / 10.0}
 }
 
+proc read_shot_test_source relative_path {
+    set channel [open [file join $::de1plus_dir $relative_path] rb]
+    set contents [read $channel]
+    close $channel
+    return $contents
+}
+
+proc load_shot_test_proc {relative_path proc_name namespace_name} {
+    set source_text [read_shot_test_source $relative_path]
+    set start [string first "proc $proc_name" $source_text]
+    if {$start < 0} {
+        error "Could not find proc $proc_name in $relative_path"
+    }
+    set command ""
+    foreach line [split [string range $source_text $start end] \n] {
+        append command $line \n
+        if {[info complete $command]} {
+            namespace eval $namespace_name $command
+            return
+        }
+    }
+    error "Incomplete proc $proc_name in $relative_path"
+}
+
 foreach vector {
     espresso_pressure espresso_pressure_goal
     espresso_flow espresso_flow_weight espresso_flow_weight_raw espresso_flow_goal
     espresso_temperature_basket espresso_temperature_mix espresso_temperature_goal
     espresso_weight espresso_water_dispensed
-    espresso_resistance espresso_resistance_weight espresso_state_change
+    espresso_pressure_delta espresso_flow_delta_negative
+    espresso_flow_delta_negative_2x espresso_resistance
+    espresso_resistance_weight espresso_state_change
 } {
     proc ::$vector {subcommand args} {return {}}
 }
@@ -115,5 +141,119 @@ test v2-shot-metadata-1.1 {V2 history retains machine, timers, scale, and fallba
         [dict get $shot meta in] \
         [dict get $shot meta out]
 } -result {retained 2.5 1.25 18 36}
+
+test shot-history-credentials-1.1 {
+    neither legacy nor V2 history persists account credentials
+} -setup {
+    set ::settings(decent_login_password) raw-password-marker
+    set ::settings(decent_login_password_encrypted) reusable-token-marker
+} -body {
+    set legacy [::shot::create_legacy]
+    set v2 [::shot::create]
+    list \
+        [string first raw-password-marker $legacy] \
+        [string first reusable-token-marker $legacy] \
+        [dict exists $v2 app data settings decent_login_password] \
+        [dict exists $v2 app data settings \
+            decent_login_password_encrypted]
+} -cleanup {
+    unset -nocomplain ::settings(decent_login_password)
+    unset -nocomplain ::settings(decent_login_password_encrypted)
+} -result {-1 -1 0 0}
+
+namespace eval ::plugins::log_upload {
+    variable captured_payload {}
+}
+load_shot_test_proc plugins/log_upload/plugin.tcl uploadLogfiles \
+    ::plugins::log_upload
+
+namespace eval ::logging {
+    proc flush_log {} {}
+}
+proc homedir {} {
+    return $::shot_test_data_dir
+}
+proc data_directory {} {
+    return $::shot_test_data_dir
+}
+proc format_espresso_for_history {} {
+    return {settings {safe value}}
+}
+proc read_file filename {
+    set channel [open $filename rb]
+    set contents [read $channel]
+    close $channel
+    return $contents
+}
+proc read_binary_file filename {
+    return [read_file $filename]
+}
+proc ::plugins::log_upload::upload payload {
+    set ::plugins::log_upload::captured_payload $payload
+}
+
+test log-upload-credentials-1.1 {
+    support uploads redact credentials from existing shots and current settings
+} -setup {
+    set ::shot_test_data_dir [makeDirectory log-upload-credentials]
+    file mkdir [file join $::shot_test_data_dir history]
+    set shot_path [
+        file join $::shot_test_data_dir history 20260722T120000.shot
+    ]
+    set channel [open $shot_path wb]
+    puts -nonewline $channel \
+        {settings {decent_login_password_encrypted old-token-marker}}
+    close $channel
+    set ::settings(logfile) legacy.log
+    set channel [open \
+        [file join $::shot_test_data_dir $::settings(logfile)] wb]
+    puts $channel \
+        "Login attempted, reply='historical-log-token-marker'"
+    close $channel
+    set ::settings(decent_login_password) raw-password-marker
+    set ::settings(decent_login_password_encrypted) current-token-marker
+    set ::plugins::log_upload::captured_payload {}
+} -body {
+    ::plugins::log_upload::uploadLogfiles
+    list \
+        [string first raw-password-marker \
+            $::plugins::log_upload::captured_payload] \
+        [string first old-token-marker \
+            $::plugins::log_upload::captured_payload] \
+        [string first current-token-marker \
+            $::plugins::log_upload::captured_payload] \
+        [string first historical-log-token-marker \
+            $::plugins::log_upload::captured_payload]
+} -cleanup {
+    unset -nocomplain ::settings(decent_login_password)
+    unset -nocomplain ::settings(decent_login_password_encrypted)
+    removeDirectory $::shot_test_data_dir
+    unset -nocomplain ::shot_test_data_dir
+} -result {-1 -1 -1 -1}
+
+test log-upload-credentials-1.2 {
+    malformed legacy history is omitted instead of leaking an old credential
+} -setup {
+    set ::shot_test_data_dir [makeDirectory log-upload-malformed-history]
+    file mkdir [file join $::shot_test_data_dir history]
+    set shot_path [
+        file join $::shot_test_data_dir history 20260722T130000.shot
+    ]
+    set channel [open $shot_path wb]
+    puts -nonewline $channel \
+        {settings {decent_login_password_encrypted malformed-old-token} orphan}
+    close $channel
+    set ::settings(logfile) missing.log
+    set ::settings(decent_login_password_encrypted) current-token-marker
+    set ::plugins::log_upload::captured_payload {}
+} -body {
+    ::plugins::log_upload::uploadLogfiles
+    string first malformed-old-token \
+        $::plugins::log_upload::captured_payload
+} -cleanup {
+    unset -nocomplain ::settings(decent_login_password_encrypted)
+    removeDirectory $::shot_test_data_dir
+    unset -nocomplain ::shot_test_data_dir
+} -result -1
 
 cleanupTests

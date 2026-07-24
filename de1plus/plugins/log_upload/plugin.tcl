@@ -101,12 +101,20 @@ namespace eval ::plugins::${plugin_name} {
 
         set content [encoding convertto utf-8 $content]
 
-        http::register https 443 [list ::tls::socket -servername "transfer.sh"]
-
         set boundary "--------[clock seconds]"
         set type "text/plain"
 
         set url "https://transfer.sh/log.txt"
+        if {[catch {
+            decent_require_https_url $url transfer.sh
+            decent_register_https
+        } https_error]} {
+            msg "Log upload blocked: $https_error"
+            popup [translate "Upload failed!"]
+            set settings(last_upload_result) \
+                "[translate {Upload failed!}] $https_error"
+            return
+        }
 
         set body "$content"
 
@@ -175,11 +183,16 @@ namespace eval ::plugins::${plugin_name} {
             set shot_file [lindex $shotfiles 0]
             set shotfile_contents [read_file "[data_directory]/history/$shot_file"]
         }
+        set shotfile_contents \
+            [::shot::redact_legacy_history_for_support $shotfile_contents]
 
-        set settings_contents [array get ::settings]
+        set settings_contents [::shot::settings_for_history]
         set spacer "--------------"
 
-        ::plugins::log_upload::upload "$shotfile_contents\n$spacer\n$settings_contents\n$spacer\n$log_file_contents"
+        set upload_contents \
+            "$shotfile_contents\n$spacer\n$settings_contents\n$spacer\n$log_file_contents"
+        ::plugins::log_upload::upload \
+            [::shot::redact_sensitive_values $upload_contents]
     }
 
     proc browse {} {

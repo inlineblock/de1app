@@ -42,7 +42,10 @@ proc de1_ui_startup {} {
         cd [homedir]
     }
 
-	http::register https 443 [list ::tls::socket -require true -cafile [homedir]/allcerts.pem]
+    if {[catch {decent_register_https} https_error]} {
+        msg -ERROR \
+            "Verified HTTPS is unavailable; network updates and HTTPS plugins are disabled: $https_error"
+    }
 
     msg -INFO "Tcl version $::tcl_patchLevel"
     # There are multiple reports of AndroWish 2020-11-05 causing crashes in early 2021
@@ -279,5 +282,3 @@ proc proc_profile_start {} {
 	after 1500 { pp_install }
 	after 21500 { pp_dump; catch {::logging::flush_log}; after 600 { exit 0 } }
 }
-
-

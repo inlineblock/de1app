@@ -119,8 +119,6 @@ namespace eval ::plugins::${plugin_name} {
         set protocol "http"
         if {[info exists settings(use_http)] && $settings(use_http) == 0} {
             set protocol "https"
-            package require tls
-            http::register https 443 [list ::tls::socket -servername $settings(server_url)]
         }
 
         # 生成时间戳
@@ -134,6 +132,18 @@ namespace eval ::plugins::${plugin_name} {
         # 简洁的参数：只有 machine_id, timestamp, plugin_version
         # Clean parameters: only machine_id, timestamp, plugin_version
         set url "$base_url?machine_id=$machine_id&timestamp=$timestamp&plugin_version=$version"
+
+        if {$protocol eq "https" && [catch {
+            decent_require_https_url $url $settings(server_url)
+            decent_register_https
+        } https_error]} {
+            msg "HTTPS upload blocked: $https_error"
+            popup [translate_toast "Upload failed!"]
+            set settings(last_upload_result) \
+                "[translate {Upload failed!}] $https_error"
+            plugins save_settings print_the_shot
+            return
+        }
         
         msg "Clean Upload URL: $url"
         msg "Parameters: machine_id=$machine_id, timestamp=$timestamp, plugin_version=$version"
