@@ -762,7 +762,11 @@ proc eureka_precisa_cmd {payload name} {
 		return
 	}
 
-	userdata_append "SCALE: eureka_precisa $name" [list ble write $::de1(scale_device_handle) $::de1(suuid_eureka_precisa) $::sinstance($::de1(suuid_eureka_precisa)) $::de1(cuuid_eureka_precisa_cmd) $::cinstance($::de1(cuuid_eureka_precisa_cmd)) $payload] 0
+	# AndroWish's response-bearing FFF2 write returns success on current
+	# Android tablets but produces neither a callback nor a scale action.
+	# Explicitly use WRITE_TYPE_NO_RESPONSE; de1_comms releases these
+	# serialized writes with its guarded timeout.
+	userdata_append "SCALE: eureka_precisa $name" [list ble write $::de1(scale_device_handle) $::de1(suuid_eureka_precisa) $::sinstance($::de1(suuid_eureka_precisa)) $::de1(cuuid_eureka_precisa_cmd) $::cinstance($::de1(cuuid_eureka_precisa_cmd)) $::ble_write_type_no_response $payload] 0
 	# The tare is not yet confirmed to us, we can therefore assume it worked out
 }
 
@@ -854,7 +858,8 @@ proc solo_barista_cmd {payload name} {
 		return
 	}
 
-	userdata_append "SCALE: solo_barista $name" [list ble write $::de1(scale_device_handle) $::de1(suuid_solo_barista) $::sinstance($::de1(suuid_solo_barista)) $::de1(cuuid_solo_barista_cmd) $::cinstance($::de1(cuuid_solo_barista_cmd)) $payload] 0
+	# Solo uses the same FFF2 protocol and Android no-response write mode.
+	userdata_append "SCALE: solo_barista $name" [list ble write $::de1(scale_device_handle) $::de1(suuid_solo_barista) $::sinstance($::de1(suuid_solo_barista)) $::de1(cuuid_solo_barista_cmd) $::cinstance($::de1(cuuid_solo_barista_cmd)) $::ble_write_type_no_response $payload] 0
 	# The tare is not yet confirmed to us, we can therefore assume it worked out
 }
 

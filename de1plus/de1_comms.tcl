@@ -22,11 +22,34 @@ proc long_to_little_endian_hex {in} {
 # msg -DEBUG "::comms exists: [namespace exists ::comms]" (no)
 
 namespace eval ::comms {
+	variable eureka_write_ack_timeout_ms 200
 
 	proc ::comms::msg {first args} {
 
 		if { ![::logging::ble_log_enabled $first] } return
 		::logging::default_logger $first "de1_comms:" {*}$args
+	}
+
+	proc is_eureka_scale_command {comment} {
+		return [expr {
+			[string match "SCALE: eureka_precisa *" $comment] ||
+			[string match "SCALE: solo_barista *" $comment]
+		}]
+	}
+
+	proc release_eureka_scale_write_without_ack {write_token comment} {
+		if {![info exists ::de1(userdata_write_token)] ||
+				$::de1(userdata_write_token) != $write_token ||
+				![info exists ::de1(wrote)] ||
+				$::de1(wrote) != 1} {
+			return
+		}
+
+		::msg -NOTICE "EUREKA_TARE_TRACE stage=write_ack_timeout_release" \
+			"write_token=$write_token" \
+			"comment=[list $comment]"
+		set ::de1(wrote) 0
+		run_next_userdata_cmd
 	}
 }
 
@@ -77,6 +100,7 @@ proc run_next_userdata_cmd {} {
 		set _cmd [lindex $cmd 1]
 		set _cmd_command [lindex $_cmd 0]
 		set _readable ""
+		set is_eureka_scale_command [::comms::is_eureka_scale_command $_comment]
 
 		# PERF: $_readable is used ONLY in the -INFO "DEQ" log line just below,
 		# which is suppressed at the default BLE log level. Building it
@@ -111,6 +135,7 @@ proc run_next_userdata_cmd {} {
 
 
 		# setting "wrote" to 1 before running the command, so that if the command is not a BLE operation, it can choose to unset "wrote" and cause the cmd stack to continue unspooling
+		set write_token [incr ::de1(userdata_write_token)]
 		set ::de1(wrote) 1
 
 		set eer ""
@@ -122,6 +147,21 @@ proc run_next_userdata_cmd {} {
 			catch {
 				::comms::msg -ERROR "run_next_userdata_cmd catch error: $::errorInfo"
 			}
+		}
+
+		# Android's BLE layer can successfully accept Eureka/Solo FFF2 writes
+		# without delivering the characteristic-write callback that normally
+		# releases this shared queue. Let a real callback win when it arrives,
+		# then use a guarded fallback so reset/tare/timer commands cannot
+		# deadlock behind a missing callback. The token prevents an old timeout
+		# from releasing a newer write.
+		if {$is_eureka_scale_command &&
+				[ifexists ::android 0] == 1 &&
+				$errcode == 0 &&
+				$result == 1} {
+			after $::comms::eureka_write_ack_timeout_ms \
+				[list ::comms::release_eureka_scale_write_without_ack \
+					$write_token $_comment]
 		}
 
 		if {$result != 1} {

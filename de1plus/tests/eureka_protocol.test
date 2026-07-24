@@ -1,0 +1,82 @@
+package require tcltest 2
+namespace import ::tcltest::*
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+package provide de1_comms 1.1
+package provide de1_device_scale 1.0
+package provide de1_logging 1.2
+
+namespace eval ::logging {
+    proc ble_log_enabled args {return 0}
+    proc default_logger args {}
+}
+namespace eval ::device::scale {
+    proc eureka_tare_trace args {}
+}
+
+proc ifexists {name {default ""}} {
+    upvar 1 $name value
+    if {[info exists value]} {
+        return $value
+    }
+    return $default
+}
+proc userdata_append {comment command vital} {
+    lappend ::eureka_protocol_writes [list $comment $command $vital]
+}
+
+set ::has_bluetooth 0
+source [file join $de1plus_dir bluetooth.tcl]
+
+test eureka-explicit-write-type-1.1 {Eureka reset and tare use explicit no-response Android writes} -setup {
+    set ::eureka_protocol_writes {}
+    array set ::settings {scale_type eureka_precisa}
+    array set ::de1 {
+        scale_device_handle scale-7
+        suuid_eureka_precisa service
+        cuuid_eureka_precisa_cmd command
+    }
+    set ::sinstance(service) 17
+    set ::cinstance(command) 19
+} -body {
+    eureka_precisa_reset_timer
+    eureka_precisa_tare
+
+    set reset_command [lindex [lindex $::eureka_protocol_writes 0] 1]
+    set tare_command [lindex [lindex $::eureka_protocol_writes 1] 1]
+    list \
+        [llength $reset_command] \
+        [lindex $reset_command 7] \
+        [binary encode hex [lindex $reset_command 8]] \
+        [llength $tare_command] \
+        [lindex $tare_command 7] \
+        [binary encode hex [lindex $tare_command 8]]
+} -result {9 1 aa023535 9 1 aa023131}
+
+test solo-explicit-write-type-1.1 {Solo commands use the same explicit no-response write mode} -setup {
+    set ::eureka_protocol_writes {}
+    array set ::settings {scale_type solo_barista}
+    array set ::de1 {
+        scale_device_handle scale-8
+        suuid_solo_barista service
+        cuuid_solo_barista_cmd command
+    }
+    set ::sinstance(service) 17
+    set ::cinstance(command) 19
+} -body {
+    solo_barista_reset_timer
+    solo_barista_tare
+
+    set reset_command [lindex [lindex $::eureka_protocol_writes 0] 1]
+    set tare_command [lindex [lindex $::eureka_protocol_writes 1] 1]
+    list \
+        [llength $reset_command] \
+        [lindex $reset_command 7] \
+        [binary encode hex [lindex $reset_command 8]] \
+        [llength $tare_command] \
+        [lindex $tare_command 7] \
+        [binary encode hex [lindex $tare_command 8]]
+} -result {9 1 aa023535 9 1 aa023131}
+
+cleanupTests

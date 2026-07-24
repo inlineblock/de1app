@@ -1,0 +1,90 @@
+package require tcltest 2
+namespace import ::tcltest::*
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+package provide de1_bluetooth 1.0
+package provide de1_logging 1.2
+
+namespace eval ::logging {
+    proc ble_log_enabled args {return 0}
+    proc default_logger args {}
+}
+
+proc ifexists {name {default ""}} {
+    upvar 1 $name value
+    if {[info exists value]} {
+        return $value
+    }
+    return $default
+}
+proc msg args {}
+
+array set ::settings {comms_debugging 0}
+source [file join $de1plus_dir de1_comms.tcl]
+
+test eureka-missing-write-ack-1.1 {
+    Android Eureka writes release the queue without letting stale timeouts release newer writes
+} -setup {
+    set ::existing_after_ids [after info]
+    set ::android 1
+    set ::has_bluetooth 1
+    set ::ble_calls {}
+    set ::de1(wrote) 0
+    set ::de1(userdata_write_token) 0
+    set ::de1(device_handle) de1-3
+    set ::de1(scale_device_handle) scale-7
+    set ::de1(cmdstack) [list \
+        [list {SCALE: eureka_precisa reset timer} \
+            [list ble write scale-7 FFF0 1 FFF2 2 1 reset] 0] \
+        [list {SCALE: eureka_precisa tare} \
+            [list ble write scale-7 FFF0 1 FFF2 2 1 tare] 0]]
+    proc ble {subcommand args} {
+        lappend ::ble_calls [list $subcommand {*}$args]
+        return 1
+    }
+} -body {
+    run_next_userdata_cmd
+    set first_token $::de1(userdata_write_token)
+    set initial [list \
+        $::de1(wrote) \
+        [llength $::de1(cmdstack)] \
+        [llength $::ble_calls]]
+
+    ::comms::release_eureka_scale_write_without_ack \
+        $first_token {SCALE: eureka_precisa reset timer}
+    set second_token $::de1(userdata_write_token)
+    set after_first_release [list \
+        $::de1(wrote) \
+        [llength $::de1(cmdstack)] \
+        [llength $::ble_calls] \
+        $second_token]
+
+    ::comms::release_eureka_scale_write_without_ack \
+        $first_token {SCALE: eureka_precisa reset timer}
+    set after_stale_release [list \
+        $::de1(wrote) \
+        [llength $::de1(cmdstack)] \
+        [llength $::ble_calls]]
+
+    ::comms::release_eureka_scale_write_without_ack \
+        $second_token {SCALE: eureka_precisa tare}
+    list \
+        $initial \
+        $after_first_release \
+        $after_stale_release \
+        [list \
+            $::de1(wrote) \
+            [llength $::de1(cmdstack)] \
+            [llength $::ble_calls]]
+} -cleanup {
+    foreach after_id [after info] {
+        if {$after_id ni $::existing_after_ids} {
+            after cancel $after_id
+        }
+    }
+    unset -nocomplain ::android ::existing_after_ids
+    rename ble {}
+} -result {{1 1 1} {1 0 2 2} {1 0 2} {0 0 2}}
+
+cleanupTests
