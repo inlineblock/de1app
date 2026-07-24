@@ -1815,6 +1815,28 @@ proc decent_need_to_create_an_account_link_show {} {
 	return ""
 }
 
+proc settings_scale_reset_timer {} {
+	if {![::device::scale::is_connected]} {
+		return 0
+	}
+
+	say [translate "Reset timer"] $::settings(sound_button_in)
+	scale_timer_reset
+	popup [translate_toast "Timer reset"]
+	return 1
+}
+
+proc settings_scale_tare {} {
+	if {![::device::scale::is_connected]} {
+		return 0
+	}
+
+	say [translate "Tare"] $::settings(sound_button_in)
+	::device::scale::tare
+	popup [translate_toast "Tare"]
+	return 1
+}
+
 proc send_decent_tech_support_email {} {
 	if {[ifexists ::de1(tech_support_subject)] != "" && [ifexists ::de1(tech_support_body)] != ""} {
 		set tech_support_body [subst {$::de1(tech_support_body)\n\nSN: [ifexists ::settings(sn)]}]
@@ -1876,7 +1898,6 @@ proc send_decent_tech_support_email {} {
 		# add_de1_variable "settings_4" 900 1050 -font Helv_7 -fill "#bec7db" -justify "left" -anchor "nw" -textvariable {[if {$::settings(scale_bluetooth_address) != ""} { return [return_scale_timer] } else {return "" } ] }
 		
 		add_de1_button "settings_4" {say [translate {Remove}] $::settings(sound_button_in); remove_peripheral $::settings(scale_bluetooth_address) ; set ::settings(scale_bluetooth_address) ""; fill_peripheral_listbox} 1030 1100 1250 1140 ""
-		add_de1_button "settings_4" {say [translate {Tare}] $::settings(sound_button_in); ::device::scale::tare; popup [translate_toast "Tare"]} 800 1100 1026 1140 ""
 		add_de1_widget "settings_4" listbox 670 1150 { 
 				set ::ble_scale_listbox_widget $widget
 				bind $widget <<ListboxSelect>> ::change_scale_bluetooth_device
@@ -1889,6 +1910,12 @@ proc send_decent_tech_support_email {} {
 		proc set_ble_scale_scrollbar_dimensions {} {
 			set_scrollbar_dimensions $::ble_scale_scrollbar $::ble_scale_listbox_widget
 		}
+
+		add_de1_variable "settings_4" 835 1370 -font Helv_6_bold -fill "#4e85f4" -justify "center" -anchor "center" -textvariable {[if {[::device::scale::is_connected]} { return \[[translate "Reset timer"]\] } else { return "" }]}
+		add_de1_button "settings_4" {settings_scale_reset_timer} 680 1315 990 1420 ""
+
+		add_de1_variable "settings_4" 1125 1370 -font Helv_6_bold -fill "#4e85f4" -justify "center" -anchor "center" -textvariable {[if {[::device::scale::is_connected]} { return \[[translate "Tare"]\] } else { return "" }]}
+		add_de1_button "settings_4" {settings_scale_tare} 995 1315 1260 1420 ""
 
 #set_next_page off settings_4
 

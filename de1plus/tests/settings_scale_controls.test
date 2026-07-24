@@ -1,0 +1,82 @@
+package require tcltest 2
+namespace import ::tcltest::*
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+proc read_settings_control_source {} {
+    set channel [open [
+        file join $::de1plus_dir skins default de1_skin_settings.tcl
+    ] rb]
+    set contents [read $channel]
+    close $channel
+    return $contents
+}
+
+proc load_settings_control_proc {proc_name} {
+    set source_text [read_settings_control_source]
+    set start [string first "proc $proc_name" $source_text]
+    if {$start < 0} {
+        error "Could not find proc $proc_name"
+    }
+
+    set command ""
+    foreach line [split [string range $source_text $start end] \n] {
+        append command $line \n
+        if {[info complete $command]} {
+            uplevel #0 $command
+            return
+        }
+    }
+    error "Incomplete proc $proc_name"
+}
+
+proc translate value {return $value}
+proc translate_toast value {return $value}
+proc say {label sound} {
+    lappend ::settings_scale_control_events [list say $label $sound]
+}
+proc popup label {
+    lappend ::settings_scale_control_events [list popup $label]
+}
+proc scale_timer_reset {} {
+    lappend ::settings_scale_control_events reset_timer
+}
+namespace eval ::device::scale {
+    proc is_connected {} {
+        return $::settings_scale_connected
+    }
+    proc tare {} {
+        lappend ::settings_scale_control_events tare
+    }
+}
+
+load_settings_control_proc settings_scale_reset_timer
+load_settings_control_proc settings_scale_tare
+
+test settings-scale-controls-disconnected-1.1 {
+    scale controls do nothing while the scale is disconnected
+} -setup {
+    set ::settings_scale_connected 0
+    set ::settings_scale_control_events {}
+    set ::settings(sound_button_in) sound
+} -body {
+    list \
+        [settings_scale_reset_timer] \
+        [settings_scale_tare] \
+        $::settings_scale_control_events
+} -result {0 0 {}}
+
+test settings-scale-controls-connected-1.1 {
+    scale controls dispatch the production reset and tare paths
+} -setup {
+    set ::settings_scale_connected 1
+    set ::settings_scale_control_events {}
+    set ::settings(sound_button_in) sound
+} -body {
+    list \
+        [settings_scale_reset_timer] \
+        [settings_scale_tare] \
+        $::settings_scale_control_events
+} -result {1 1 {{say {Reset timer} sound} reset_timer {popup {Timer reset}} {say Tare sound} tare {popup Tare}}}
+
+cleanupTests
