@@ -698,7 +698,7 @@ namespace eval ::dui {
 		
 		proc exists { sound_name } {
 			variable sounds
-			return [info exists sounds(sound_name)]
+			return [info exists sounds($sound_name)]
 		}
 		
 		proc make { sound_name } {
@@ -6951,64 +6951,108 @@ namespace eval ::dui {
 			variable pages_data
 			variable variables_cache
 			variable warned_variables
-			
-			set can [dui canvas]
-			set current_page [current]
-						
-			set something_updated 0	
-			if {[info exists pages_data(${current_page},variables)] == 1} {
-				# Run actions
-				foreach action [actions {} update_vars] {
-					uplevel #0 $action
-				}
-				set ns [dui::page::get_namespace $current_page]
-				if { $ns ne "" && [info procs ${ns}::update_vars] ne "" } {
-					uplevel #0 ${ns}::update_vars
-				}				
-				foreach action [actions $current_page update_vars] {
-					uplevel #0 $action
-				}
-				
-				# Update the variables				
-				set ids_to_update $pages_data(${current_page},variables) 
-				foreach {id varcode} $ids_to_update {
-					set varvalue ""
-					try {
-						# Originally just [subst $varcode], but if 'list' was used within $varcode, it would use
-						# 'dui page list' instead of '::list'						
-						set varvalue [uplevel #0 [::list subst $varcode]]
-					} on error err {
-						# The log can fill with thousands of identical entries if this is hit, so we save those already
-						#	warned about, to warn just once per ID.
-						if { $id ni $warned_variables } {  
-							msg -ERROR [namespace current] update_onscreen_variables: "Can't update '$id' with code '$varcode': $err"
-							lappend warned_variables $id
+
+			set something_updated 0
+			try {
+				set can [dui canvas]
+				set current_page [current]
+				if {[info exists pages_data(${current_page},variables)] == 1} {
+					# Run each action independently. A broken skin/plugin callback
+					# must not starve every dynamic item on the page.
+					foreach action [actions {} update_vars] {
+						if {[catch {uplevel #0 $action} err]} {
+							set warning_key "global-action:$action"
+							if {$warning_key ni $warned_variables} {
+								msg -ERROR [namespace current] update_onscreen_variables: \
+									"Global update action '$action' failed: $err"
+								lappend warned_variables $warning_key
+							}
+						}
+					}
+					set ns [dui::page::get_namespace $current_page]
+					if { $ns ne "" && [info procs ${ns}::update_vars] ne "" } {
+						if {[catch {uplevel #0 ${ns}::update_vars} err]} {
+							set warning_key "page-proc:${ns}::update_vars"
+							if {$warning_key ni $warned_variables} {
+								msg -ERROR [namespace current] update_onscreen_variables: \
+									"Page update proc '${ns}::update_vars' failed: $err"
+								lappend warned_variables $warning_key
+							}
+						}
+					}
+					foreach action [actions $current_page update_vars] {
+						if {[catch {uplevel #0 $action} err]} {
+							set warning_key "page-action:$current_page:$action"
+							if {$warning_key ni $warned_variables} {
+								msg -ERROR [namespace current] update_onscreen_variables: \
+									"Page update action '$action' failed: $err"
+								lappend warned_variables $warning_key
+							}
 						}
 					}
 
-					if { [ifexists variables_cache($id)] ne $varvalue } {
-						$can itemconfig $id -text $varvalue
-						set variables_cache($id) $varvalue
-						set something_updated 1
+					# Update the variables
+					set ids_to_update $pages_data(${current_page},variables)
+					foreach {id varcode} $ids_to_update {
+						set varvalue ""
+						try {
+							# Originally just [subst $varcode], but if 'list' was used within $varcode, it would use
+							# 'dui page list' instead of '::list'
+							set varvalue [uplevel #0 [::list subst $varcode]]
+						} on error err {
+							# The log can fill with thousands of identical entries if this is hit, so we save those already
+							#	warned about, to warn just once per ID.
+							if { $id ni $warned_variables } {
+								msg -ERROR [namespace current] update_onscreen_variables: "Can't update '$id' with code '$varcode': $err"
+								lappend warned_variables $id
+							}
+						}
+
+						if { [ifexists variables_cache($id)] ne $varvalue } {
+							if {[catch {$can itemconfig $id -text $varvalue} err]} {
+								if { $id ni $warned_variables } {
+									msg -ERROR [namespace current] update_onscreen_variables: \
+										"Can't update canvas item '$id': $err"
+									lappend warned_variables $id
+								}
+							} else {
+								set variables_cache($id) $varvalue
+								set something_updated 1
+							}
+						}
 					}
 				}
-			}
-		
-			# john 3-10-19 not sure we need to do a forced screen update
-			# See also https://wiki.tcl-lang.org/page/Update+considered+harmful
-#			if {$something_updated == 1} {
-#				update
-#			}
-		
-			#set y [clock milliseconds]
-			#puts "elapsed: [expr {$y - $x}] $something_updated"
 
-			if {[info exists ::dui::page::update_onscreen_variables_alarm_handle] == 1} {
-				after cancel $update_onscreen_variables_alarm_handle
-				unset -nocomplain update_onscreen_variables_alarm_handle
+				# john 3-10-19 not sure we need to do a forced screen update
+				# See also https://wiki.tcl-lang.org/page/Update+considered+harmful
+#				if {$something_updated == 1} {
+#					update
+#				}
+
+				#set y [clock milliseconds]
+				#puts "elapsed: [expr {$y - $x}] $something_updated"
+			} on error err {
+				catch {
+					set warning_key "unexpected-refresh:$err"
+					if {$warning_key ni $warned_variables} {
+						msg -ERROR [namespace current] update_onscreen_variables: \
+							"Unexpected refresh failure: $err"
+						lappend warned_variables $warning_key
+					}
+				}
+			} finally {
+				if {[info exists update_onscreen_variables_alarm_handle]} {
+					catch {after cancel $update_onscreen_variables_alarm_handle}
+					unset -nocomplain update_onscreen_variables_alarm_handle
+				}
+				set interval [ifexists ::settings(timer_interval) 200]
+				if {![string is integer -strict $interval] || $interval < 10} {
+					set interval 200
+				}
+				set update_onscreen_variables_alarm_handle \
+					[after $interval ::dui::page::update_onscreen_variables]
 			}
-			set update_onscreen_variables_alarm_handle [after $::settings(timer_interval) ::dui::page::update_onscreen_variables]
-			
+
 		}
 		
 		# Calculates x-axis coordinates for pages items and returns absolute coordinates, either in the base screen
@@ -7165,7 +7209,8 @@ namespace eval ::dui {
 	namespace eval item {
 		namespace export add delete get get_widget type dui_type config cget coords \
 			enable_or_disable enable disable show_or_hide show hide add_image_dirs image_dirs \
-			listbox_get_selection listbox_set_selection relocate_text_wrt moveto moveby pages
+			add_sound_dirs sound_dirs listbox_get_selection listbox_set_selection \
+			relocate_text_wrt moveto moveby pages
 		namespace ensemble create
 	
 		# Stores the initial tap position when dragging dscale sliders. Array keys are <first_page>,<dscale_tag>, and
@@ -7324,7 +7369,7 @@ namespace eval ::dui {
 					} elseif { $page eq {} } {
 						set page [string range [lindex $item_pages 0] 2 end]
 						lappend tags [lindex $item_tags 0]
-					} elseif { $page in $item_pages }  {
+					} elseif { "p:$page" in $item_pages }  {
 						lappend tags [lindex $item_tags 0]
 					} else {
 						msg -ERROR [namespace current] "page_and_tag_from_ids: item $id with tag '[lindex $item_tags 0]' is not on page '$page' like the first id [lindex $ids 0]"
@@ -7381,13 +7426,13 @@ namespace eval ::dui {
 			}
 			
 			foreach t $tag {
-				if { [info exists types($page:$tag)] } {
-					lappend result $types($page:$tag)
+				if { [info exists types($page:$t)] } {
+					lappend result $types($page:$t)
 				} else {
 					# Check if the item is indexed on a different maiin page
-					set item_pages [pages $page $tag]
-					if { $page in $item_pages && [info exists types([lindex $item_pages 0]:$tag)] } {
-						lappend result $types([lindex $item_pages 0]:$tag)
+					set item_pages [pages $page $t]
+					if { $page in $item_pages && [info exists types([lindex $item_pages 0]:$t)] } {
+						lappend result $types([lindex $item_pages 0]:$t)
 					} else {
 						lappend result {}
 					}
@@ -8043,10 +8088,10 @@ if { $tags eq "selected_bev_type*"} { msg "SELECTED_BEV_TYPE id=$id, current_pag
 			
 			foreach dir $args {
 				if { [file isdirectory $dir] } {
-					if { $dir in $img_dirs } {
+					if { $dir in $sound_dirs } {
 						msg -NOTICE [namespace current] "sounds directory '$dir' was already in the list"
 					} else {
-						lappend img_dirs $dir
+						lappend sound_dirs $dir
 						msg [namespace current] "adding sounds directory '$dir'"
 					}
 				} else {
@@ -9212,7 +9257,7 @@ if { $tags eq "selected_bev_type*"} { msg "SELECTED_BEV_TYPE id=$id, current_pag
 
 				if { $col ne {} } {
 					if { $ms == 0 } {
-						set ms [incr max_ns 40]
+						set ms [incr max_ms 40]
 					}
 					after $ms $can itemconfigure $tag -fill $col
 				}
@@ -9223,7 +9268,7 @@ if { $tags eq "selected_bev_type*"} { msg "SELECTED_BEV_TYPE id=$id, current_pag
 			if { $max_ms == 0 } {
 				set max_ms 200
 			} elseif { $col ne {} && $ms == $max_ms } {
-				incr max_ns 40
+				incr max_ms 40
 			}
 			
 			incr n -1

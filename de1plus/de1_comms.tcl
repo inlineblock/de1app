@@ -111,11 +111,12 @@ proc run_next_userdata_cmd {} {
 
 
 		# setting "wrote" to 1 before running the command, so that if the command is not a BLE operation, it can choose to unset "wrote" and cause the cmd stack to continue unspooling
-		set ::de1(wrote) 1
+			set ::de1(wrote) 1
 
-		set eer ""
-		set errcode [catch {
-			set result [{*}[lindex $cmd 1]]
+			set eer ""
+			set result 0
+			set errcode [catch {
+				set result [{*}[lindex $cmd 1]]
 		} eer]
 
 		if {$errcode != 0} {
@@ -139,7 +140,54 @@ proc run_next_userdata_cmd {} {
 				msg -ERROR "BLE error info $::errorInfo"
 			}
 
-			if {[ifexists ::sinstance($::de1(suuid))] == ""} {
+			if {$threw && [string first "invalid handle" $::errorInfo] != -1 } {
+				::comms::msg -INFO "Not retrying this command because BLE handle for the device is now invalid, 1='[lindex $cmds 1]' 2='[lindex $cmds 2]' 3='[lindex $cmds 3]' vital='$vital'"
+
+				set de1_handle [ifexists ::de1(device_handle)]
+				set scale_handle [ifexists ::de1(scale_device_handle)]
+				set failed_command [lindex $cmd 1]
+				set direct_ble [expr {[lindex $failed_command 0] eq "ble"}]
+				set failed_handle \
+					[expr {$direct_ble ? [lindex $failed_command 2] : ""}]
+				set failed_de1 [expr {
+					($direct_ble && $failed_handle eq $de1_handle) ||
+					(!$direct_ble && [lindex $failed_command 0] in {
+						de1_comm de1_ble
+					})
+				}]
+				set failed_scale [expr {
+					($direct_ble && $failed_handle eq $scale_handle) ||
+					(!$direct_ble && [string match "SCALE:*" $_comment])
+				}]
+				if {$de1_handle ne "" && $de1_handle != 0 && $failed_de1} {
+					::comms::msg -INFO "Processing DE1 disconnect/bad handle"
+					de1_disconnect_handler $de1_handle
+					set ::de1(device_handle) 0
+					return
+				}
+
+				if {$scale_handle ne "" && $scale_handle != 0 && $failed_scale} {
+					::comms::msg -INFO "Processing scale disconnect/bad handle"
+					# Consume the failed head before reconnecting. Unlike the DE1
+					# handler, scale_disconnect_handler intentionally preserves
+					# unrelated queued commands. Also discard later direct BLE
+					# writes that captured the same now-invalid scale handle.
+					set retained_cmds {}
+					foreach queued_cmd $cmds {
+						set queued_words [lindex $queued_cmd 1]
+						if {[lindex $queued_words 0] eq "ble" &&
+								[lindex $queued_words 2] eq $scale_handle} {
+							continue
+						}
+						lappend retained_cmds $queued_cmd
+					}
+					set ::de1(cmdstack) $retained_cmds
+					scale_disconnect_handler $scale_handle
+					return
+				}
+
+				#after 500 run_next_userdata_cmd
+			} elseif {[ifexists ::sinstance($::de1(suuid))] == ""} {
 				# The DE1 is not connected, so this command could not be sent.
 				# That is not a command failure: do NOT retry a vital command in
 				# a tight 500ms loop (which spams the log forever, e.g. when a
@@ -147,24 +195,6 @@ proc run_next_userdata_cmd {} {
 				# drain; settings are re-sent when the DE1 reconnects.
 				::comms::msg -NOTICE "Preceeding command not sent because the DE1 is not connected; not retrying:" \
 					[::logging::format_map_asc_bin [lindex $cmd 1]]
-
-			} elseif {$threw && [string first "invalid handle" $::errorInfo] != -1 } {
-				::comms::msg -INFO "Not retrying this command because BLE handle for the device is now invalid, 1='[lindex $cmds 1]' 2='[lindex $cmds 2]' 3='[lindex $cmds 3]' vital='$vital'"
-
-				if {[string first {$::de1(device_handle)} $::errorInfo] != -1 } {
-					::comms::msg -INFO "Processing DE1 disconnect/bad handle"
-					de1_disconnect_handler $::de1(device_handle)
-					set ::de1(device_handle) 0
-					#return
-				}
-
-				if {[string first {$::de1(scale_device_handle)} $::errorInfo] != -1 } {
-					::comms::msg -INFO "Processing scale disconnect/bad handle"
-					scale_disconnect_handler $::de1(scale_device_handle)
-					return
-				}
-
-				#after 500 run_next_userdata_cmd
 			} elseif {$vital != 1 } {
 				::comms::msg -NOTICE "Preceeding command failed; not retrying as not tagged as vital"
 				#after 500 run_next_userdata_cmd
@@ -235,12 +265,41 @@ proc append_to_de1_list {address name type} {
 }
 
 ### Handler
-proc de1_connect_handler { handle address name} {
-
-	if {$::settings(scale_bluetooth_address) != ""} {
-		ble_connect_to_scale
+proc replay_pending_safety_requests {} {
+	if {[info exists ::de1(pending_safety_replay_after_id)]} {
+		catch {after cancel $::de1(pending_safety_replay_after_id)}
+		unset -nocomplain ::de1(pending_safety_replay_after_id)
 	}
 
+	set pending_idle [expr {[ifexists ::de1(pending_idle_request)] == 1}]
+	set pending_profile [expr {
+		[ifexists ::de1(pending_profile_restore)] == 1
+	}]
+	if {!$pending_idle && !$pending_profile} {
+		return 0
+	}
+	if {$::de1(device_handle) == 0} {
+		return 0
+	}
+	if {[ifexists ::sinstance($::de1(suuid))] eq ""} {
+		set ::de1(pending_safety_replay_after_id) \
+			[after 250 replay_pending_safety_requests]
+		return 0
+	}
+
+	set replayed_idle 0
+	if {$pending_idle &&
+			[de1_send_state "go idle after reconnect" $::de1_state(Idle)]} {
+		unset -nocomplain ::de1(pending_idle_request)
+		set replayed_idle 1
+	}
+	if {$pending_profile && [de1_send_shot_frames]} {
+		unset -nocomplain ::de1(pending_profile_restore)
+	}
+	return $replayed_idle
+}
+
+proc de1_connect_handler { handle address name} {
 	incr ::successful_de1_connection_count
 	set ::failed_attempt_count_connecting_to_de1 0
 
@@ -252,6 +311,22 @@ proc de1_connect_handler { handle address name} {
 
 	set ::de1(device_handle) $handle
 	append_to_de1_list $address $name "ble"
+
+	set had_pending_idle \
+		[expr {[ifexists ::de1(pending_idle_request)] == 1}]
+	if {$had_pending_idle} {
+		::comms::msg -NOTICE \
+			"Replaying the Idle request that could not be sent while disconnected"
+	}
+	if {[ifexists ::de1(pending_profile_restore)] == 1} {
+		::comms::msg -NOTICE \
+			"Restoring the espresso profile after cancelled maintenance"
+	}
+	replay_pending_safety_requests
+
+	if {$::settings(scale_bluetooth_address) != ""} {
+		ble_connect_to_scale
+	}
 
 	if {[ifexists ::de1(in_fw_update_mode)] == 1} {
 		::comms::msg -NOTICE "in_fw_update_mode : de1 connected"
@@ -269,7 +344,9 @@ proc de1_connect_handler { handle address name} {
 			if {[info exists ::de1(first_connection_was_made)] != 1} {
 				# on app startup, wake the machine up
 				set ::de1(first_connection_was_made) 1
-				start_idle
+				if {!$had_pending_idle} {
+					start_idle
+				}
 			}
 
 			read_de1_state
@@ -604,13 +681,14 @@ proc scale_disconnect_handler { handle } {
 	# 2021-11-25 Johanna: Removed to see if it is the cause for the lunar connection issues
 	#remove_matching_ble_queue_entries {^SCALE:}
 
-	catch {
-		set event_dict [dict create \
-			event_time $event_time \
-			address $address \
-		]
-
+	set event_dict [dict create \
+		event_time [expr {[clock milliseconds] / 1000.0}] \
+		address [ifexists ::settings(scale_bluetooth_address)] \
+	]
+	if {[catch {
 		::device::scale::event::apply::on_disconnect_callbacks $event_dict
+	} err]} {
+		::comms::msg -ERROR "Scale disconnect callback failed: $err"
 	}
 
 	if {$::de1(bluetooth_scale_connection_attempts_tried) < $::de1(scale_max_connection_retry_attempts)} {
@@ -1405,7 +1483,7 @@ proc de1_send_state {comment msg} {
 	::comms::msg -NOTICE de1_send_state "'$comment'" [::logging::format_asc_bin msg]
 	if {[ifexists ::sinstance($::de1(suuid))] == ""} {
 		::comms::msg -DEBUG "DE1 not connected, cannot send BLE command 13"
-		return
+		return 0
 	}
 
 	#clear_timers
@@ -1417,6 +1495,7 @@ proc de1_send_state {comment msg} {
 
 	#set ::de1(substate) -
 	userdata_append $comment [list de1_comm write "RequestedState" "$msg"] 1
+	return 1
 }
 
 
@@ -1468,6 +1547,15 @@ proc remove_matching_ble_queue_entries {comment_regexp} {
 proc de1_send_shot_frames { {override {}} } {
 	::comms::msg -NOTICE de1_send_shot_frames
 
+	if {$override eq ""} {
+		set validation [::profile::validate_current_settings]
+		if {![dict get $validation valid]} {
+			::comms::msg -ERROR "Not sending invalid espresso profile: [dict get $validation message]"
+			catch {popup [dict get $validation message]}
+			return 0
+		}
+	}
+
 	###
 	### NB: The BLE queue is not thread safe
 	###
@@ -1475,7 +1563,11 @@ proc de1_send_shot_frames { {override {}} } {
 	# this is to track which frames are ACKed as having been successfully sent
 	unset -nocomplain ::de1(shot_frames_sent)
 
-	set parts [de1_packed_shot_wrapper $override]
+	if {[catch {set parts [de1_packed_shot_wrapper $override]} err]} {
+		::comms::msg -ERROR "Could not prepare espresso profile: $err"
+		catch {popup "The espresso profile could not be prepared: $err"}
+		return 0
+	}
 	set header [lindex $parts 0]
 
 	####
@@ -1511,7 +1603,7 @@ proc de1_send_shot_frames { {override {}} } {
 	}
 
 	userdata_append "Confirm that all shot frames were correctly sent"  [list confirm_de1_send_shot_frames_worked [lindex $parts 1]] 1
-	return
+	return 1
 }
 
 proc de1_send_pre_maintenance_profile {} {

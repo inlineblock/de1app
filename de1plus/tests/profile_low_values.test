@@ -1,0 +1,545 @@
+package require tcltest 2
+namespace import ::tcltest::*
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+package provide huddle 1.0
+package provide json 1.0
+package provide lambda 1.0
+package provide de1_device_scale 1.0
+package provide de1_event 1.0
+package provide de1_logging 1.0
+package provide de1_shot 2.0
+
+proc ifexists {name {default ""}} {
+    upvar 1 $name value
+    if {[info exists value]} {
+        return $value
+    }
+    return $default
+}
+proc msg args {}
+proc translate value {return $value}
+proc lambda args {return ::profile_low_values_noop}
+proc ::profile_low_values_noop args {}
+namespace eval ::de1::event::listener {
+    proc after_flow_complete_add args {}
+}
+
+source [file join $de1plus_dir profile.tcl]
+source [file join $de1plus_dir binary.tcl]
+source [file join $de1plus_dir vars.tcl]
+
+rename range_check_shot_variables range_check_shot_variables_real
+proc range_check_shot_variables {} {}
+
+proc test_step {{temperature 92} {seconds 1}} {
+    return [list \
+        name test \
+        temperature $temperature \
+        sensor coffee \
+        pump pressure \
+        transition fast \
+        pressure 1 \
+        flow 1 \
+        seconds $seconds \
+        volume 0 \
+        exit_if 0 \
+    ]
+}
+
+test u8p1-clamps-1.1 {U8P1 cannot wrap negative or upper-end temperatures} -body {
+    list \
+        [convert_float_to_U8P1 -17.8] \
+        [convert_float_to_U8P1 0] \
+        [convert_float_to_U8P1 105] \
+        [convert_float_to_U8P1 127.5] \
+        [convert_float_to_U8P1 128]
+} -result {0 0 210 255 255}
+
+test heating-progress-1.1 {heating progress is bounded for zero and tiny targets} -body {
+    list \
+        [bounded_percentage 90 0] \
+        [bounded_percentage 90 0.1] \
+        [bounded_percentage 90 1] \
+        [bounded_percentage 90 92] \
+        [bounded_progress_bar_count 100 20 1]
+} -result {100 100 100 98 20}
+
+test advanced-temperature-clamp-lower-1.1 {advanced step reductions stop at zero} -body {
+    set ::settings(settings_profile_type) settings_2c
+    set ::settings(espresso_temperature) 0
+    set ::settings(advanced_shot) [list [test_step 0] [test_step 105]]
+    change_espresso_temperature -1
+
+    set temperatures {}
+    foreach step $::settings(advanced_shot) {
+        array set props $step
+        lappend temperatures $props(temperature)
+    }
+    list $::settings(espresso_temperature) $temperatures
+} -result {0 {0 104}}
+
+test advanced-temperature-clamp-upper-1.1 {advanced step increases stop at 105} -body {
+    set ::settings(settings_profile_type) settings_2c
+    set ::settings(espresso_temperature) 104
+    set ::settings(advanced_shot) [list [test_step 104] [test_step 105]]
+    change_espresso_temperature 10
+
+    set temperatures {}
+    foreach step $::settings(advanced_shot) {
+        array set props $step
+        lappend temperatures $props(temperature)
+    }
+    list $::settings(espresso_temperature) $temperatures
+} -result {105 {105 105}}
+
+test zero-total-rejected-1.1 {a whole profile cannot have zero execution time} -body {
+    dict get [::profile::validate_advanced_shot [list [test_step 92 0]]] valid
+} -result 0
+
+test individual-zero-allowed-1.1 {a zero-second transition remains valid beside a timed step} -body {
+    dict get [::profile::validate_advanced_shot \
+        [list [test_step 92 0] [test_step 92 10]]] valid
+} -result 1
+
+test malformed-exit-rejected-1.1 {enabled move-on state requires a recognized condition} -body {
+    array set props [test_step]
+    set props(exit_if) 1
+    dict get [::profile::validate_advanced_shot [list [array get props]]] valid
+} -result 0
+
+test nonfinite-temperature-rejected-1.1 {non-finite temperatures never reach graph or serializer paths} -body {
+    dict get [::profile::validate_advanced_shot [list [test_step Inf]]] valid
+} -result 0
+
+proc flow_settings {hold decline} {
+    return [list \
+        advanced_shot {} \
+        espresso_temperature_steps_enabled 0 \
+        preinfusion_time 0 \
+        temp_bump_time_seconds 2 \
+        espresso_temperature 92 \
+        espresso_temperature_0 92 \
+        espresso_temperature_1 92 \
+        espresso_temperature_2 92 \
+        espresso_temperature_3 92 \
+        preinfusion_flow_rate 4 \
+        preinfusion_stop_pressure 4 \
+        espresso_hold_time $hold \
+        espresso_decline_time $decline \
+        flow_profile_hold 2 \
+        flow_profile_decline 1 \
+        maximum_pressure 0 \
+        maximum_pressure_range_default 0.6 \
+        maximum_flow_range_default 0.6 \
+        final_desired_shot_weight 36 \
+        final_desired_shot_volume 36 \
+        settings_profile_type settings_2b \
+    ]
+}
+
+proc converted_durations {hold decline} {
+    array set source [flow_settings $hold $decline]
+    array set converted [::profile::flow_to_advanced_list source]
+    set durations {}
+    foreach step $converted(advanced_shot) {
+        array set props $step
+        lappend durations $props(seconds)
+    }
+    return $durations
+}
+
+test flow-decline-gate-1.1 {decline exists when hold is zero} -body {
+    converted_durations 0 10
+} -result 10
+
+test flow-decline-gate-1.2 {zero decline does not create a zero-duration decline frame} -body {
+    converted_durations 10 0
+} -result 10
+
+proc packed_header_counts {profile_type steps count_start} {
+    set ::settings(insert_preinfusion_pause) 1
+    set ::settings(espresso_temperature) 92
+    set packed [de1_packed_shot [list \
+        settings_profile_type $profile_type \
+        advanced_shot $steps \
+        final_desired_shot_volume_advanced_count_start $count_start]]
+    binary scan [lindex $packed 0] cu* header
+    return [lrange $header 1 2]
+}
+
+test advanced-slow-start-1.1 {slow-start does not add a 21st advanced frame} -body {
+    set steps {}
+    for {set i 0} {$i < 20} {incr i} {
+        lappend steps [test_step]
+    }
+    packed_header_counts settings_2c $steps 99
+} -result {20 20}
+
+test basic-slow-start-1.1 {slow-start adds and counts one basic-profile frame} -body {
+    packed_header_counts settings_2b [list [test_step]] 0
+} -result {2 1}
+
+test bundled-profiles-1.1 {all bundled advanced profiles pass shared validation} -body {
+    set failures {}
+    foreach filename [glob -nocomplain [file join $de1plus_dir profiles *.tcl]] {
+        unset -nocomplain profile
+        set channel [open $filename r]
+        set contents [read $channel]
+        close $channel
+        array set profile $contents
+        if {[info exists profile(advanced_shot)] && [llength $profile(advanced_shot)] > 0} {
+            set result [::profile::validate_advanced_shot $profile(advanced_shot)]
+            if {![dict get $result valid]} {
+                lappend failures [list [file tail $filename] [dict get $result message]]
+            }
+        }
+    }
+    set failures
+} -result {}
+
+proc homedir {} {
+    return $::de1plus_dir
+}
+proc data_directory {} {
+    return $::de1plus_dir
+}
+proc read_binary_file {filename} {
+    set channel [open $filename r]
+    set contents [read $channel]
+    close $channel
+    return $contents
+}
+proc save_settings {} {
+    incr ::test_recovery_saves
+    return 1
+}
+
+test bundled-profile-candidates-1.1 {every bundled profile passes the exact pre-selection validation path} -body {
+    array unset ::settings
+    array set ::settings [read_binary_file [file join $::de1plus_dir profiles default.tcl]]
+
+    set failures {}
+    foreach filename [glob -nocomplain [file join $::de1plus_dir profiles *.tcl]] {
+        unset -nocomplain candidate
+        if {![prepare_profile_candidate $filename candidate]} {
+            lappend failures [list [file tail $filename] unreadable]
+            continue
+        }
+        set validation [::profile::validate_settings candidate]
+        if {![dict get $validation valid]} {
+            lappend failures [list [file tail $filename] [dict get $validation message]]
+        }
+    }
+    set failures
+} -result {}
+
+test persisted-profile-recovery-1.1 {invalid persisted state recovers without rewriting its custom profile} -body {
+    set ::test_recovery_saves 0
+    set invalid_step [test_step 0 0]
+    array unset ::settings
+    array set ::settings [list \
+        settings_profile_type settings_2c \
+        advanced_shot [list $invalid_step] \
+        profile_filename missing_custom_profile \
+        profile_title Broken]
+
+    set recovered [recover_invalid_profile_settings]
+    set validation [::profile::validate_current_settings]
+    list \
+        $recovered \
+        [dict get $validation valid] \
+        $::settings(profile_filename) \
+        $::test_recovery_saves \
+        [file exists [file join $::de1plus_dir profiles missing_custom_profile.tcl]]
+} -result {1 1 default 1 0}
+
+test missing-advanced-shot-candidate-1.1 {an incomplete advanced profile cannot inherit the active recipe} -setup {
+    set broken_profile [makeFile {
+        profile_title {Incomplete advanced}
+        settings_profile_type settings_2c
+        final_desired_shot_weight 36
+    } incomplete_advanced.tcl]
+    array unset ::settings
+    array set ::settings [read_binary_file [file join $::de1plus_dir profiles default.tcl]]
+    set ::settings(advanced_shot) [list [test_step 92 10]]
+} -body {
+    unset -nocomplain candidate
+    list \
+        [prepare_profile_candidate $broken_profile candidate] \
+        [info exists candidate(advanced_shot)] \
+        [llength $::settings(advanced_shot)]
+} -cleanup {
+    removeFile $broken_profile
+} -result {0 1 1}
+
+test profile-instructions-selection-1.1 {validated custom profile instructions still execute after isolated candidate apply} -setup {
+    set profile_root [makeDirectory profile-selection]
+    file mkdir [file join $profile_root profiles]
+    set source_channel [open [file join $::de1plus_dir profiles default.tcl] r]
+    set profile_contents [read $source_channel]
+    close $source_channel
+    append profile_contents "\nadvanced_shot_tcl [list {set ::profile_instruction_executed 1}]\n"
+    set target_channel [open [file join $profile_root profiles scripted.tcl] w]
+    puts -nonewline $target_channel $profile_contents
+    close $target_channel
+
+    rename data_directory data_directory_real_for_test
+    proc data_directory {} {return $::profile_root}
+    rename ::profile::sync_from_legacy ::profile::sync_from_legacy_real_for_test
+    proc ::profile::sync_from_legacy {} {}
+    rename send_de1_settings_soon send_de1_settings_soon_real_for_test
+    proc send_de1_settings_soon {} {}
+    proc language {} {return en}
+    proc update_onscreen_variables {} {}
+    proc popup args {}
+
+    array unset ::settings
+    array set ::settings [read_binary_file [file join $::de1plus_dir profiles default.tcl]]
+    set ::profile_instruction_executed 0
+} -body {
+    select_profile scripted
+    list \
+        $::profile_instruction_executed \
+        [expr {$::settings(advanced_shot_tcl) ne ""}] \
+        [dict get [::profile::validate_current_settings] valid]
+} -cleanup {
+    rename data_directory {}
+    rename data_directory_real_for_test data_directory
+    rename ::profile::sync_from_legacy {}
+    rename ::profile::sync_from_legacy_real_for_test ::profile::sync_from_legacy
+    rename send_de1_settings_soon {}
+    rename send_de1_settings_soon_real_for_test send_de1_settings_soon
+    rename language {}
+    rename update_onscreen_variables {}
+    rename popup {}
+    removeDirectory $profile_root
+} -result {1 1 1}
+
+test legacy-list-reader-1.1 {profile list input is parsed as data and is never executed} -body {
+    set ::profile_list_injected 0
+    set hostile_title {Demo; set ::profile_list_injected 1}
+    unset -nocomplain parsed
+    array set parsed [::profile::read_legacy list \
+        [list profile_title $hostile_title settings_profile_type settings_2c \
+            advanced_shot [list [test_step]]]]
+    list $parsed(profile_title) $::profile_list_injected
+} -result {{Demo; set ::profile_list_injected 1} 0}
+
+test invalid-import-1.1 {invalid plugin profile import leaves the active profile untouched} -setup {
+    array unset ::settings
+    array set ::settings [read_binary_file [file join $::de1plus_dir profiles default.tcl]]
+    set before_title $::settings(profile_title)
+    set before_steps $::settings(advanced_shot)
+} -body {
+    set imported [::profile::import_legacy [list \
+        profile_title Broken \
+        settings_profile_type settings_2c \
+        advanced_shot [list [test_step 0 0]]]]
+    list \
+        $imported \
+        [expr {$::settings(profile_title) eq $before_title}] \
+        [expr {$::settings(advanced_shot) eq $before_steps}]
+} -result {0 1 1}
+
+test huddle-string-escaping-1.1 {profile text reaches Huddle unchanged for one JSON escaping pass} -body {
+    set original "A\\\"B\\\\C\nD\t\u2615"
+    expr {[::profile::escape_for_huddle $original] eq $original}
+} -result 1
+
+test delete-profile-preflight-1.1 {profile deletion is refused when Default cannot be validated first} -setup {
+    set delete_root [makeDirectory delete-preflight]
+    file mkdir [file join $delete_root profiles]
+    set victim [file join $delete_root profiles victim.tcl]
+    set victim_channel [open $victim w]
+    puts $victim_channel {profile_title Victim}
+    close $victim_channel
+
+    rename data_directory data_directory_real_for_delete_test
+    proc data_directory {} {return $::delete_root}
+    proc ::delete_test_widget {subcommand args} {
+        if {$subcommand eq "curselection"} {
+            return 0
+        }
+        return ""
+    }
+    proc popup args {}
+    set ::globals(profiles_listbox) ::delete_test_widget
+    set ::profile_number_to_directory(0) victim
+    set ::settings(read_only) 0
+    set ::settings(profile) Victim
+} -body {
+    delete_selected_profile
+    list [file exists $victim] $::settings(profile)
+} -cleanup {
+    rename data_directory {}
+    rename data_directory_real_for_delete_test data_directory
+    rename ::delete_test_widget {}
+    rename popup {}
+    removeDirectory $delete_root
+} -result {1 Victim}
+
+test corrupt-existing-import-1.1 {corrupt matching profile rolls imported state back instead of throwing} -setup {
+    set import_root [makeDirectory corrupt-import]
+    file mkdir [file join $import_root profiles]
+    set corrupt_path [file join $import_root profiles corrupt.tcl]
+    set corrupt_channel [open $corrupt_path w]
+    puts $corrupt_channel {profile_title Corrupt orphan}
+    close $corrupt_channel
+
+    rename data_directory data_directory_real_for_import_test
+    proc data_directory {} {return $::import_root}
+    rename homedir homedir_real_for_import_test
+    proc homedir {} {return $::import_root}
+    array unset ::settings
+    array set ::settings [read_binary_file [file join $::de1plus_dir profiles default.tcl]]
+    set before_title $::settings(profile_title)
+    unset -nocomplain imported_profile
+    array set imported_profile [array get ::settings]
+    set imported_profile(profile_title) Imported
+    set imported_profile(profile_filename) corrupt
+} -body {
+    set code [catch {
+        set result [::profile::import_legacy [array get imported_profile]]
+    } err]
+    list $code $result [expr {$::settings(profile_title) eq $before_title}]
+} -cleanup {
+    rename data_directory {}
+    rename data_directory_real_for_import_test data_directory
+    rename homedir {}
+    rename homedir_real_for_import_test homedir
+    removeDirectory $import_root
+} -result {0 0 1}
+
+test imported-profile-path-1.1 {imported filenames are confined to the profiles directory} -setup {
+    set import_root [makeDirectory import-path]
+    file mkdir [file join $import_root profiles]
+    file mkdir [file join $import_root profiles_v2]
+    set safe_profile [file join $import_root profiles outside.tcl]
+    file copy -force [file join $::de1plus_dir profiles default.tcl] $safe_profile
+    set outside_file [file join $import_root outside.tcl]
+    set outside_channel [open $outside_file w]
+    puts -nonewline $outside_channel sentinel
+    close $outside_channel
+
+    rename data_directory data_directory_real_for_path_test
+    proc data_directory {} {return $::import_root}
+    rename homedir homedir_real_for_path_test
+    proc homedir {} {return $::import_root}
+    foreach command {
+        fill_profiles_listbox fill_advanced_profile_steps_listbox
+        load_advanced_profile_step update_de1_explanation_chart
+        profile_has_changed_set_colors
+    } {
+        if {[info commands $command] ne ""} {
+            rename $command ${command}_real_for_path_test
+        }
+    }
+    proc fill_profiles_listbox {} {}
+    proc fill_advanced_profile_steps_listbox {} {}
+    proc load_advanced_profile_step args {}
+    proc update_de1_explanation_chart {} {}
+    proc profile_has_changed_set_colors {} {}
+    rename send_de1_settings_soon send_de1_settings_soon_real_for_path_test
+    proc send_de1_settings_soon {} {}
+    proc dui args {}
+
+    array unset ::settings
+    array set ::settings [read_binary_file [file join $::de1plus_dir profiles default.tcl]]
+    unset -nocomplain imported_profile
+    array set imported_profile [array get ::settings]
+    set imported_profile(profile_title) Traversal
+    set imported_profile(profile_filename) ../outside
+} -body {
+    set result [::profile::import_legacy [array get imported_profile]]
+    set outside_channel [open $outside_file r]
+    set outside_contents [read $outside_channel]
+    close $outside_channel
+    list $result $::settings(profile_filename) $outside_contents
+} -cleanup {
+    rename data_directory {}
+    rename data_directory_real_for_path_test data_directory
+    rename homedir {}
+    rename homedir_real_for_path_test homedir
+    foreach command {
+        fill_profiles_listbox fill_advanced_profile_steps_listbox
+        load_advanced_profile_step update_de1_explanation_chart
+        profile_has_changed_set_colors
+    } {
+        rename $command {}
+        if {[info commands ${command}_real_for_path_test] ne ""} {
+            rename ${command}_real_for_path_test $command
+        }
+    }
+    rename dui {}
+    rename send_de1_settings_soon {}
+    rename send_de1_settings_soon_real_for_path_test send_de1_settings_soon
+    removeDirectory $import_root
+} -result {1 outside sentinel}
+
+test delayed-profile-save-command-1.1 {hostile profile titles remain data in delayed save completion} -setup {
+    rename select_profile select_profile_real_for_test
+    proc select_profile name {
+        set ::profile_selected_by_callback $name
+    }
+    proc ::profile_test_widget {subcommand args} {
+        set ::profile_widget_callback [list $subcommand {*}$args]
+    }
+    set ::profile_save_injected 0
+    set hostile_title [format {normal%s; set ::profile_save_injected 1; #} \}]
+} -body {
+    finish_profile_save $hostile_title ::profile_test_widget safe_profile
+    list \
+        [expr {$::settings(profile_title) eq $hostile_title}] \
+        $::profile_save_injected \
+        $::profile_selected_by_callback \
+        $::profile_widget_callback
+} -cleanup {
+    rename select_profile {}
+    rename select_profile_real_for_test select_profile
+    rename ::profile_test_widget {}
+} -result {1 0 safe_profile {icursor 999}}
+
+proc espresso_elapsed {subcommand args} {
+    if {$subcommand eq "length"} {
+        return 6
+    }
+    return {}
+}
+proc espresso_pressure {subcommand args} {
+    if {$subcommand eq "length"} {
+        return 6
+    }
+    return {}
+}
+namespace eval ::shot {
+    proc create_legacy {} {return legacy}
+    proc create {} {return v2}
+}
+proc write_file {filename data} {
+    set result [lindex $::history_write_results 0]
+    set ::history_write_results [lrange $::history_write_results 1 end]
+    return $result
+}
+proc history_save_result {write_results} {
+    set ::history_write_results $write_results
+    set ::settings(history_saved) 0
+    set ::settings(should_save_history) 1
+    set ::settings(espresso_clock) 100
+    unset -nocomplain ::settings(history_saved_shot_filename)
+    save_this_espresso_to_history {} {}
+    return [list \
+        $::settings(history_saved) \
+        [info exists ::settings(history_saved_shot_filename)]]
+}
+
+test history-write-results-1.1 {history remains retryable until both formats are durable} -body {
+    list \
+        [history_save_result {0 0}] \
+        [history_save_result {1 0}] \
+        [history_save_result {0 1}] \
+        [history_save_result {1 1}]
+} -result {{0 0} {0 0} {0 0} {1 1}}
+
+cleanupTests

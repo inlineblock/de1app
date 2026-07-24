@@ -734,7 +734,11 @@ proc accelerometer_angle_text {} {
 	set delta 0
 	catch {
 		set delta [expr {$accelerometer_read_count - $last_acc_count}]
-		set rate [expr {1000* ([clock milliseconds] - $since_last_acc}]
+		set elapsed_ms [expr {[clock milliseconds] - $since_last_acc}]
+		if {$elapsed_ms > 0} {
+			set rate [round_to_one_digits \
+				[expr {1000.0 * $delta / $elapsed_ms}]]
+		}
 	}
 	set since_last_acc [clock milliseconds]
 	set last_acc_count $accelerometer_read_count
@@ -1712,6 +1716,51 @@ proc round_to_integer {in} {
     return $x
 }
 
+proc bounded_percentage {current target {nonpositive_target_result 100}} {
+	set percentage 0
+	if {[catch {
+		set current [expr {double($current)}]
+		set target [expr {double($target)}]
+		if {$target <= 0} {
+			set percentage $nonpositive_target_result
+		} else {
+			set percentage [expr {round(100.0 * $current / $target)}]
+		}
+		if {$percentage < 0} {
+			set percentage 0
+		}
+		if {$percentage > 100} {
+			set percentage 100
+		}
+	}]} {
+		set percentage 0
+	}
+	return $percentage
+}
+
+proc bounded_progress_bar_count {percentage {width 20} {show_start 0}} {
+	if {[catch {
+		set width [expr {int($width)}]
+		if {$width < 0} {
+			set width 0
+		}
+		set percentage [expr {double($percentage)}]
+		set bars [expr {int(($percentage / 100.0) * $width)}]
+		if {$show_start && $percentage >= 0 && $percentage < 100} {
+			incr bars
+		}
+		if {$bars < 0} {
+			set bars 0
+		}
+		if {$bars > $width} {
+			set bars $width
+		}
+	}]} {
+		set bars 0
+	}
+	return $bars
+}
+
 proc celsius_to_fahrenheit {in} {
 	set x 0
 	catch {
@@ -1952,16 +2001,48 @@ proc delete_selected_profile {} {
 		hide_unhide_toggle_profile $fn
 		return
 	}
-	#return
 
-	catch {
-		# if run on a readonly file system, like on OSX version in Downloads folder, this will fail
-		file delete $fn
+	set default_fn "[data_directory]/profiles/default.tcl"
+	unset -nocomplain default_candidate
+	if {![prepare_profile_candidate $default_fn default_candidate]} {
+		msg -ERROR "Cannot delete '$profile' because Default could not be read"
+		catch {popup [translate_toast "Default profile could not be loaded"]}
+		return
+	}
+	set default_validation [::profile::validate_settings default_candidate]
+	if {![dict get $default_validation valid]} {
+		msg -ERROR "Cannot delete '$profile' because Default is invalid: [dict get $default_validation message]"
+		catch {popup [dict get $default_validation message]}
+		return
 	}
 
-	set ::settings(profile) "default"
-	fill_profiles_listbox 
-	#preview_profile 
+	if {[catch {
+		# If run on a readonly file system, like an OSX version in Downloads,
+		# deletion can fail. Do not pretend another profile became active.
+		file delete $fn
+	} err]} {
+		msg -ERROR "Could not delete profile '$fn': $err"
+		catch {popup [translate_toast "The profile could not be deleted"]}
+		return
+	}
+
+	set v2_fn "[data_directory]/profiles_v2/${profile}.json"
+	if {[file exists $v2_fn] && [catch {file delete $v2_fn} err]} {
+		msg -WARNING "Could not delete V2 profile '$v2_fn': $err"
+	}
+
+	# The selected list item is already the active recipe. Actually load and
+	# persist Default so the UI, in-memory recipe, and machine agree.
+	if {[select_profile default] != 1} {
+		# The file was preflighted immediately before deletion, so this is only
+		# a last-resort guard against a later UI/custom-instruction failure.
+		apply_profile_settings default_candidate
+		::profile::sync_from_legacy
+		remember_valid_profile_settings
+		send_de1_settings_soon
+	}
+	save_settings
+	fill_profiles_listbox
 
 }
 
@@ -2610,8 +2691,24 @@ proc change_current_adv_shot_step_name {} {
 	fill_advanced_profile_steps_listbox
 }
 
+proc clamp_advanced_count_start {} {
+	set frame_count [llength [ifexists ::settings(advanced_shot)]]
+	set count_start [ifexists ::settings(final_desired_shot_volume_advanced_count_start)]
+	if {![string is integer -strict $count_start]} {
+		set count_start 0
+	}
+	if {$count_start < 0} {
+		set count_start 0
+	}
+	if {$count_start > $frame_count} {
+		set count_start $frame_count
+	}
+	set ::settings(final_desired_shot_volume_advanced_count_start) $count_start
+}
+
 proc save_current_adv_shot_step { {discard {}} } {
 	set ::settings(advanced_shot) [lreplace $::settings(advanced_shot) [current_adv_step] [current_adv_step]  [array get ::current_adv_step]]
+	clamp_advanced_count_start
 
 	profile_has_changed_set
 	# for display purposes, make the espresso temperature be equal to the temperature of the first step in the advanced shot
@@ -2628,6 +2725,7 @@ proc delete_current_adv_step {} {
 	}
 
 	set ::settings(advanced_shot) [lreplace $::settings(advanced_shot)  [current_adv_step] [current_adv_step]]
+	clamp_advanced_count_start
 
 	msg -DEBUG "delete_current_adv_step: deleting"
 	set ::current_step_number 0
@@ -2667,6 +2765,7 @@ proc add_to_current_adv_step {} {
 	}
 
 	set ::settings(advanced_shot) $newlist
+	clamp_advanced_count_start
 	fill_advanced_profile_steps_listbox
 
 	#$::advanced_shot_steps_widget selection set $stepnum;
@@ -2928,6 +3027,77 @@ proc change_scale_bluetooth_device {} {
 }
 
 
+proc prepare_profile_candidate {filename candidate_var} {
+	upvar 1 $candidate_var candidate
+	if {![file exists $filename]} {
+		return 0
+	}
+
+	unset -nocomplain candidate
+	array set candidate [array get ::settings]
+	foreach var [profile_persistence_vars] {
+		unset -nocomplain candidate($var)
+	}
+	set candidate(profile) [file rootname [file tail $filename]]
+	set candidate(profile_notes) ""
+	set candidate(advanced_shot) ""
+	set candidate(advanced_shot_tcl) ""
+	set candidate(read_only) 0
+	set candidate(read_only_backup) ""
+	set candidate(profile_editor) ""
+	set candidate(preinfusion_flow_rate) 4
+	set candidate(maximum_pressure) 0
+	set candidate(maximum_flow) 0
+	set candidate(maximum_pressure_range_default) 0.9
+	set candidate(maximum_flow_range_default) 1.0
+	set candidate(maximum_pressure_range_advanced) 0.6
+	set candidate(maximum_flow_range_advanced) 0.6
+	set candidate(profile_language) en
+	unset -nocomplain candidate(profile_video_help)
+
+	# Match load_settings_vars semantics: these fields reset for older profiles,
+	# while other omitted fields inherit the app/machine defaults already loaded.
+	unset -nocomplain candidate(espresso_temperature_steps_enabled)
+	set candidate(final_desired_shot_volume_advanced_count_start) 0
+	set candidate(settings_profile_type) settings_2a
+
+	if {[catch {
+		array set profile_file_settings \
+			[encoding convertfrom utf-8 [read_binary_file $filename]]
+	}]} {
+		return 0
+	}
+	foreach {key value} [array get profile_file_settings] {
+		set candidate($key) $value
+	}
+
+	set candidate(settings_profile_type) \
+		[::profile::fix_profile_type $candidate(settings_profile_type)]
+	if {$candidate(settings_profile_type) eq "settings_2c" &&
+			![info exists profile_file_settings(advanced_shot)]} {
+		return 0
+	}
+	if {$candidate(settings_profile_type) eq "settings_2c" &&
+			[ifexists candidate(final_desired_shot_weight)] ne "" &&
+			[ifexists candidate(final_desired_shot_weight_advanced)] eq ""} {
+		set candidate(final_desired_shot_weight_advanced) \
+			$candidate(final_desired_shot_weight)
+	}
+	if {[ifexists candidate(final_desired_shot_volume)] eq ""} {
+		set candidate(final_desired_shot_volume) \
+			[ifexists candidate(final_desired_shot_weight)]
+	}
+	if {![info exists profile_file_settings(beverage_type)]} {
+		set candidate(beverage_type) {}
+	}
+	if {![info exists profile_file_settings(read_only)]} {
+		set candidate(read_only) 0
+	}
+
+	set candidate(profile_filename) [file rootname [file tail $filename]]
+	return 1
+}
+
 proc select_profile { profile } {
 
 	msg -NOTICE "select_profile: '$profile'"
@@ -2937,28 +3107,28 @@ proc select_profile { profile } {
 
 
 	set fn "[data_directory]/profiles/${profile}.tcl"
-	set ::settings(profile) $profile
-	set ::settings(profile_notes) ""
-	set ::settings(advanced_shot_tcl) ""
-	set ::settings(read_only) ""
-	set ::settings(read_only_backup) ""
-	set ::settings(profile_editor) ""
-	
-	# for importing De1 profiles that don't have this feature.
-	set ::settings(preinfusion_flow_rate) 4
-
-	# Disable limits by default
-	set ::settings(maximum_pressure) 0
-	set ::settings(maximum_flow) 0
-
-	# 
-	unset -nocomplain ::settings(profile_video_help)
-
 	if {[file exists $fn] != 1} {
 		return "-1"
 	}
-	load_settings_vars $fn
 
+	unset -nocomplain candidate_profile
+	if {![prepare_profile_candidate $fn candidate_profile]} {
+		set err "The profile file could not be read."
+		msg -ERROR "Could not inspect profile '$profile': $err"
+		catch {popup "The selected profile could not be loaded: $err"}
+		return "-1"
+	}
+	set candidate_validation [::profile::validate_settings candidate_profile]
+	if {![dict get $candidate_validation valid]} {
+		msg -ERROR "Refusing to select invalid profile '$profile': [dict get $candidate_validation message]"
+		catch {popup [dict get $candidate_validation message]}
+		return "-1"
+	}
+
+	# Apply exactly what was validated. Re-reading into the existing settings
+	# array can inherit stale fields that were absent from the profile file.
+	apply_profile_settings candidate_profile
+	unset -nocomplain ::settings(profile_video_help)
 	set ::settings(profile_filename) $profile
 
 	if {[language] != "en" && $::settings(profile_language) == "en" && [ifexists ::settings(author)] == "Decent"} {
@@ -2976,17 +3146,34 @@ proc select_profile { profile } {
 
 
 	::profile::sync_from_legacy
+	remember_valid_profile_settings
 
 	update_onscreen_variables
 	profile_has_not_changed_set
 
 	if {$::settings(advanced_shot_tcl) != ""} {
-		eval $::settings(advanced_shot_tcl)
+		if {[catch {eval $::settings(advanced_shot_tcl)} err]} {
+			msg -ERROR "Profile instructions failed for '$profile': $err"
+			apply_profile_settings ::last_valid_profile_settings
+			catch {popup "The profile's custom instructions failed and were not applied: $err"}
+			save_settings
+			return "-1"
+		}
+		set instruction_validation [::profile::validate_current_settings]
+		if {![dict get $instruction_validation valid]} {
+			msg -ERROR "Profile instructions made '$profile' invalid: [dict get $instruction_validation message]"
+			apply_profile_settings ::last_valid_profile_settings
+			catch {popup "The profile's custom instructions were not applied: [dict get $instruction_validation message]"}
+			save_settings
+			return "-1"
+		}
+		remember_valid_profile_settings
 	}
 
 	# as of v1.3 people can start an espresso from the group head, which means their currently selected 
 	# profile needs to sent right away to the DE1, in case the person taps the GH button to start espresso w/o leaving settings
 	send_de1_settings_soon
+	return 1
 }
 
 
@@ -3207,6 +3394,7 @@ proc load_settings_vars {fn} {
 
 	# default value 
 	set ::settings(final_desired_shot_volume_advanced_count_start) 0
+	set ::settings(advanced_shot) {}
 
 	#error "load_settings_vars"
 	# set the default profile type to use, this can be over-ridden by the saved profile
@@ -3283,8 +3471,7 @@ proc load_settings_vars {fn} {
 
 }
 
-proc save_settings_vars {fn varlist} {
-
+proc settings_vars_as_text {varlist} {
 	set txt ""
 	foreach k $varlist {
 		if {[info exists ::settings($k)] == 1} {
@@ -3292,17 +3479,128 @@ proc save_settings_vars {fn varlist} {
 			append txt "[list $k] [list $v]\n"
 		}
 	}
+	return $txt
+}
 
-	set success 0
-	catch {
-	    write_file $fn $txt
-	    set success 1
-	}
-	return $success
+proc save_settings_vars {fn varlist} {
+	return [write_file $fn [settings_vars_as_text $varlist]]
 }
 
 proc profile_vars {} {
  	return { advanced_shot espresso_temperature_steps_enabled author read_only read_only_backup espresso_hold_time preinfusion_time espresso_pressure espresso_decline_time pressure_end espresso_temperature espresso_temperature_0 espresso_temperature_1 espresso_temperature_2 espresso_temperature_3 settings_profile_type flow_profile_preinfusion flow_profile_preinfusion_time flow_profile_hold flow_profile_hold_time flow_profile_decline flow_profile_decline_time flow_profile_minimum_pressure preinfusion_flow_rate profile_notes final_desired_shot_volume final_desired_shot_weight final_desired_shot_weight_advanced tank_desired_water_temperature final_desired_shot_volume_advanced profile_title profile_language preinfusion_stop_pressure profile_hide final_desired_shot_volume_advanced_count_start beverage_type maximum_pressure maximum_pressure_range_advanced maximum_flow_range_advanced maximum_flow maximum_pressure_range_default maximum_flow_range_default insert_preinfusion_pause profile_grinder_dose_weight profile_grinder_setting}
+}
+
+proc profile_persistence_vars {} {
+	return [concat [profile_vars] {
+		profile_filename
+		profile
+		profile_to_save
+		original_profile_title
+		advanced_shot_tcl
+	}]
+}
+
+proc remember_valid_profile_settings {} {
+	set validation [::profile::validate_current_settings]
+	if {![dict get $validation valid]} {
+		return 0
+	}
+
+	unset -nocomplain ::last_valid_profile_settings
+	foreach var [profile_persistence_vars] {
+		if {[info exists ::settings($var)]} {
+			set ::last_valid_profile_settings($var) $::settings($var)
+		}
+	}
+	return 1
+}
+
+proc apply_profile_settings {settings_var} {
+	upvar 1 $settings_var source_settings
+	foreach var [profile_persistence_vars] {
+		unset -nocomplain ::settings($var)
+		if {[info exists source_settings($var)]} {
+			set ::settings($var) $source_settings($var)
+		}
+	}
+	set ::settings(profile) [ifexists ::settings(profile_title)]
+	set ::settings(original_profile_title) [ifexists ::settings(profile_title)]
+}
+
+proc recover_invalid_profile_settings {} {
+	set validation [::profile::validate_current_settings]
+	if {[dict get $validation valid]} {
+		remember_valid_profile_settings
+		return 0
+	}
+
+	set invalid_message [dict get $validation message]
+	set invalid_filename [ifexists ::settings(profile_filename)]
+	msg -ERROR "Recovering invalid persisted profile '$invalid_filename': $invalid_message"
+
+	set candidates {}
+	if {$invalid_filename ne ""} {
+		lappend candidates "[data_directory]/profiles/${invalid_filename}.tcl"
+		lappend candidates "[homedir]/profiles/${invalid_filename}.tcl"
+	}
+	lappend candidates "[homedir]/profiles/default.tcl"
+
+	foreach filename $candidates {
+		if {![file exists $filename]} {
+			continue
+		}
+		unset -nocomplain candidate
+		if {![prepare_profile_candidate $filename candidate]} {
+			msg -WARNING "Could not inspect recovery profile '$filename'"
+			continue
+		}
+		set candidate_validation [::profile::validate_settings candidate]
+		if {![dict get $candidate_validation valid]} {
+			msg -WARNING "Recovery profile '$filename' is invalid: [dict get $candidate_validation message]"
+			continue
+		}
+
+		apply_profile_settings candidate
+		remember_valid_profile_settings
+		set ::profile_recovery_message \
+			"Your active profile was invalid and was not sent to the machine. The app restored '[ifexists ::settings(profile_title)]'; the original custom profile file was left unchanged. Reason: $invalid_message"
+		save_settings
+		return 1
+	}
+
+	# Last-resort in-memory fallback for a damaged/missing profile directory.
+	# It commands no heat, pressure, or flow, but has a positive frame duration
+	# so every consumer still receives a structurally valid profile.
+	array set candidate [array get ::settings]
+	set candidate(settings_profile_type) settings_2c
+	set candidate(profile_title) "Safe recovery"
+	set candidate(profile_filename) ""
+	set candidate(profile) "Safe recovery"
+	set candidate(original_profile_title) "Safe recovery"
+	set candidate(advanced_shot_tcl) ""
+	set candidate(final_desired_shot_volume_advanced_count_start) 0
+	set candidate(advanced_shot) [list [list \
+		name "Safe recovery" \
+		temperature 0 \
+		sensor coffee \
+		pump pressure \
+		transition fast \
+		pressure 0 \
+		flow 0 \
+		seconds 1 \
+		volume 0 \
+		weight 0 \
+		exit_if 0 \
+		exit_pressure_over 0 \
+		exit_pressure_under 0 \
+		exit_flow_over 0 \
+		exit_flow_under 0]]
+	apply_profile_settings candidate
+	remember_valid_profile_settings
+	set ::profile_recovery_message \
+		"Your active profile was invalid and no saved fallback could be loaded. The app installed a no-flow safe recovery profile; the original custom profile file was left unchanged. Reason: $invalid_message"
+	save_settings
+	return 1
 }
 
 proc set_profile_title_untitled {} {
@@ -3332,12 +3630,26 @@ proc reset_default_profile {} {
 	popup [translate_toast Reset]
 }
 
+proc finish_profile_save {title widget profile_filename} {
+	set ::settings(profile_title) $title
+	catch {$widget icursor 999}
+	select_profile $profile_filename
+}
+
 proc save_profile { {do_saved_msg 1} } {
 	if {$::settings(profile_title) == [translate "Saved"]} {
-		return
+		return 0
+	}
+
+	set validation [::profile::validate_current_settings]
+	if {![dict get $validation valid]} {
+		msg -ERROR "Not saving invalid profile: [dict get $validation message]"
+		catch {popup [dict get $validation message]}
+		return 0
 	}
 
 	msg -NOTICE "saving profile: '$::settings(profile_filename)'"
+	set profile_timestamp [clock format [clock seconds] -format %Y%m%d_%H%M%S]
 
 	# if no name then give it a name which is just a number
 	set_profile_title_untitled
@@ -3380,7 +3692,6 @@ proc save_profile { {do_saved_msg 1} } {
 			# if they change the description of the profile, then save it to a new name
 			# replace prior usage of unformatted seconds with sanitized profile name and append with formatted time if file exists
 			set profile_filename [::profile::filename_from_title $::settings(profile_title)]
-			set profile_timestamp [clock format [clock seconds] -format %Y%m%d_%H%M%S] 
 			if {[file exists "[data_directory]/profiles/${profile_filename}.tcl"] == 1} {
 				append profile_filename "_" $profile_timestamp
 			}
@@ -3392,42 +3703,63 @@ proc save_profile { {do_saved_msg 1} } {
 	
 	set tclfile ${profile_filename}
 	set fn "[data_directory]/profiles/${profile_filename}.tcl"
-	
-	if {[write_file $fn ""] == 0} {
+
+	# Prepare both formats before replacing either on disk. In particular, V2
+	# conversion must not be able to leave the legacy profile truncated.
+	if {[catch {
+		set legacy_contents [settings_vars_as_text [profile_vars]]
+		set v2_contents [::profile::serialize]
+	} err]} {
+		msg -ERROR "Could not prepare profile '$profile_filename': $err"
+		catch {popup "The profile could not be saved: $err"}
+		return 0
+	}
+
+	if {[write_file $fn $legacy_contents] == 0} {
 		set fn "[data_directory]/profiles/${profile_timestamp}.tcl"
 		set tclfile ${profile_timestamp}
+		if {[write_file $fn $legacy_contents] == 0} {
+			if {$do_saved_msg == 1} {
+				set ::settings(profile_title) [translate "Invalid name"]
+			}
+			profile_has_changed_set_colors
+			return 0
+		}
+		set ::settings(profile_filename) $tclfile
+		set profile_filename $tclfile
+	}
+
+	set v2_fn "[data_directory]/profiles_v2/${profile_filename}.json"
+	if {[write_file $v2_fn $v2_contents] == 0} {
+		msg -ERROR "Could not save V2 profile '$v2_fn'"
+		catch {popup "The legacy profile was saved, but its V2 copy could not be written."}
+		profile_has_changed_set_colors
+		return 0
 	}
 
 	# set the title back to its title, after we display SAVED for a second
 	# moves the cursor to the end of the seletion after showing the "saved" message.
 
-	set cmd "set ::settings(profile_title) \{$::settings(profile_title)\}; $::globals(widget_profile_name_to_save) icursor 999; select_profile \{$tclfile\}"	
 	if {$do_saved_msg == 1} {
-		after 500 $cmd
+		after 500 [list finish_profile_save \
+			$::settings(profile_title) \
+			$::globals(widget_profile_name_to_save) \
+			$tclfile]
 	}
 
-	# Save V2 of profiles in parallel
-	::profile::save "[data_directory]/profiles_v2/${profile_filename}.json"
+	set ::settings(profile) $::settings(profile_title)
 
-	if {[save_settings_vars $fn [profile_vars]] == 1} {
-		set ::settings(profile) $::settings(profile_title)
-
-		fill_profiles_listbox 
-		update_de1_explanation_chart
+	fill_profiles_listbox
+	update_de1_explanation_chart
 
 
-		if {$do_saved_msg == 1} {
-			set ::settings(profile_title) [translate "Saved"]
-		}
-		profile_has_not_changed_set
-
-	} else {
-		if {$do_saved_msg == 1} {
-			set ::settings(profile_title) [translate "Invalid name"]
-		}
+	if {$do_saved_msg == 1} {
+		set ::settings(profile_title) [translate "Saved"]
 	}
+	profile_has_not_changed_set
 
 	profile_has_changed_set_colors
+	return 1
 }
 
 proc save_espresso_rating_to_history {} {
@@ -3450,18 +3782,32 @@ proc save_this_espresso_to_history {unused_old_state unused_new_state} {
 	# only save shots that have at least 5 data points
 	if {!$::settings(history_saved) && [espresso_elapsed length] > 5 && [espresso_pressure length] > 5 && $::settings(should_save_history) == 1} {
 
-		#TODO disable once v2 shotfiles are stable
-		set espresso_data [::shot::create_legacy]
 		set shotfn "[data_directory]/history/[clock format $::settings(espresso_clock) -format "%Y%m%dT%H%M%S"].shot"
-		write_file $shotfn $espresso_data
-
-		set espresso_data [::shot::create]
 		set jsonfn "[data_directory]/history_v2/[clock format $::settings(espresso_clock) -format "%Y%m%dT%H%M%S"].json"
-		write_file $jsonfn $espresso_data
-		msg -NOTICE "Saved this espresso to history"
 
-		set ::settings(history_saved) 1
-		set ::settings(history_saved_shot_filename) $shotfn
+		set legacy_saved 0
+		if {[catch {set espresso_data [::shot::create_legacy]} err]} {
+			msg -ERROR "Could not serialize legacy shot history: $err"
+		} else {
+			set legacy_saved [write_file $shotfn $espresso_data]
+		}
+
+		set v2_saved 0
+		if {[catch {set espresso_data [::shot::create]} err]} {
+			msg -ERROR "Could not serialize V2 shot history: $err"
+		} else {
+			set v2_saved [write_file $jsonfn $espresso_data]
+		}
+
+		if {$legacy_saved && $v2_saved} {
+			msg -NOTICE "Saved this espresso to history"
+			set ::settings(history_saved) 1
+			set ::settings(history_saved_shot_filename) $shotfn
+		} else {
+			msg -ERROR "Shot history save incomplete: legacy=$legacy_saved v2=$v2_saved; will retry"
+			set ::settings(history_saved) 0
+			unset -nocomplain ::settings(history_saved_shot_filename)
+		}
 
 	} else {
 		msg -NOTICE "Not saved to history:" \
@@ -4259,6 +4605,12 @@ proc change_espresso_temperature {amount} {
 			array set props $step
 			set temp [ifexists props(temperature)]
 			set newtemp [expr {$temp + $amount}]
+			if {$newtemp < 0} {
+				set newtemp 0
+			}
+			if {$newtemp > 105} {
+				set newtemp 105
+			}
 			if {$cnt == 1} {
 				set ::settings(espresso_temperature) $newtemp
 			}

@@ -145,7 +145,7 @@ namespace eval ::shot {
 
         set app_data [huddle create \
             settings [huddle create {*}[array get ::settings]] \
-            machine_state [huddle create {*}[array get ::DE1]] \
+            machine_state [huddle create {*}[array get ::de1]] \
         ]
 
         set app_specifics [huddle create \
@@ -157,7 +157,7 @@ namespace eval ::shot {
         set timers [huddle create]
         catch {
             foreach {name reftime} [array get ::timers] {
-                set timers [huddle append timers(${name}) ${reftime}]
+                huddle append timers $name $reftime
             }
         }
 
@@ -165,21 +165,23 @@ namespace eval ::shot {
         catch {
             set scale_data_temp {}
             array set scale_data [::device::scale::format_for_history scale_data_temp]
-            set scale [huddle append $scale espresso_start $scale_data(espresso_start) scale_raw_weight $scale_data(scale_raw_weight) scale_raw_arrival $scale_data(scale_raw_arrival)]
+            huddle append scale \
+                espresso_start $scale_data(espresso_start) \
+                scale_raw_weight $scale_data(scale_raw_weight) \
+                scale_raw_arrival $scale_data(scale_raw_arrival)
         }
 
         set beanweight $::settings(grinder_dose_weight)
-        if { $beanweight eq "" } {
-            if {[info exists file_sets(DSx_bean_weight)] == 1} {
-                set shot_data(grinder_dose_weight) $::settings(DSx_bean_weight)
-            } elseif {[info exists file_sets(bean_weight)] == 1} {
-                set shot_data(grinder_dose_weight) $::settings(bean_weight)
-            } elseif {[info exists file_sets(dsv4_bean_weight)] == 1} {
-                set shot_data(grinder_dose_weight) $::settings(dsv4_bean_weight)
-            } elseif {[info exists file_sets(dsv3_bean_weight)] == 1} {
-                set shot_data(grinder_dose_weight) $::settings(dsv3_bean_weight)
-            } elseif {[info exists file_sets(dsv2_bean_weight)] == 1} {
-                set shot_data(grinder_dose_weight) $::settings(dsv2_bean_weight)
+        if {$beanweight eq ""} {
+            foreach legacy_key {
+                DSx_bean_weight bean_weight dsv4_bean_weight
+                dsv3_bean_weight dsv2_bean_weight
+            } {
+                if {[info exists ::settings($legacy_key)] &&
+                        $::settings($legacy_key) ne ""} {
+                    set beanweight $::settings($legacy_key)
+                    break
+                }
             }
         }
 
@@ -211,7 +213,7 @@ namespace eval ::shot {
                 setting [ifexists ::settings(grinder_setting)] \
             ] \
             in $beanweight \
-            out [ifexists ::settings(drink_weight)] \
+            out $out \
             time $time \
         ]
 

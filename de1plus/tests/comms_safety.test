@@ -1,0 +1,163 @@
+package require tcltest 2
+namespace import ::tcltest::*
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+package provide de1_bluetooth 1.1
+package provide de1_logging 1.2
+
+namespace eval ::logging {
+    proc ble_log_enabled args {return 0}
+    proc default_logger args {}
+    proc format_map_asc_bin value {return $value}
+}
+namespace eval ::bt {
+    proc msg args {}
+}
+namespace eval ::device::scale::event::apply {
+    proc on_disconnect_callbacks event_dict {
+        incr ::comms_scale_disconnect_callbacks
+        set ::comms_scale_event $event_dict
+    }
+}
+
+proc msg args {}
+proc ifexists {name {default ""}} {
+    upvar 1 $name value
+    if {[info exists value]} {
+        return $value
+    }
+    return $default
+}
+proc ble {subcommand args} {
+    lappend ::comms_ble_calls [list $subcommand {*}$args]
+}
+proc ble_connect_to_scale {} {
+    incr ::comms_scale_reconnects
+}
+
+source [file join $de1plus_dir de1_comms.tcl]
+
+test scale-disconnect-event-1.1 {real scale disconnects publish complete cleanup events} -setup {
+    set ::comms_ble_calls {}
+    set ::comms_scale_disconnect_callbacks 0
+    set ::comms_scale_reconnects 0
+    array set ::settings {scale_bluetooth_address AA:BB}
+    array set ::de1 {
+        scale_device_handle scale-1
+        bluetooth_scale_connection_attempts_tried 5
+        scale_max_connection_retry_attempts 5
+    }
+    set ::currently_connecting_scale_handle 0
+} -body {
+    scale_disconnect_handler scale-1
+    list \
+        $::de1(scale_device_handle) \
+        $::comms_scale_disconnect_callbacks \
+        [dict get $::comms_scale_event address] \
+        [expr {[dict get $::comms_scale_event event_time] > 0}]
+} -result {0 1 AA:BB 1}
+
+rename de1_disconnect_handler de1_disconnect_handler_real_for_test
+proc de1_disconnect_handler handle {
+    incr ::comms_de1_disconnects
+    set ::de1(device_handle) 0
+    set ::de1(cmdstack) {}
+}
+rename scale_disconnect_handler scale_disconnect_handler_real_for_test
+proc scale_disconnect_handler handle {
+    incr ::comms_scale_disconnects
+    set ::de1(scale_device_handle) 0
+}
+
+test invalid-de1-handle-1.1 {invalid direct DE1 handle clears connection and cannot resurrect its queue} -setup {
+    set ::has_bluetooth 1
+    set ::comms_de1_disconnects 0
+    set ::de1(wrote) 0
+    set ::de1(device_handle) de1-3
+    set ::de1(scale_device_handle) 0
+    set ::de1(suuid) service
+    set ::sinstance(service) 1
+    set ::de1(cmdstack) [list \
+        [list first [list ble write de1-3 service char payload] 0] \
+        [list later [list ble write de1-3 service char payload] 0]]
+    rename ble ::comms_ble_real_for_error_test
+    proc ble {subcommand args} {
+        error "invalid handle de1-3"
+    }
+} -body {
+    run_next_userdata_cmd
+    list \
+        $::comms_de1_disconnects \
+        $::de1(device_handle) \
+        [llength $::de1(cmdstack)]
+} -cleanup {
+    rename ble {}
+    rename ::comms_ble_real_for_error_test ble
+} -result {1 0 0}
+
+test invalid-scale-handle-1.1 {all queued direct writes for an invalid scale handle are discarded together} -setup {
+    set ::has_bluetooth 1
+    set ::comms_scale_disconnects 0
+    set ::de1(wrote) 0
+    set ::de1(device_handle) de1-3
+    set ::de1(scale_device_handle) scale-7
+    set ::de1(suuid) service
+    set ::sinstance(service) 1
+    set ::de1(cmdstack) [list \
+        [list {SCALE: first} [list ble write scale-7 service char one] 0] \
+        [list {SCALE: stale} [list ble write scale-7 service char two] 0] \
+        [list {DE1: retained} [list ble write de1-3 service char three] 0]]
+    rename ble ::comms_ble_real_for_scale_error_test
+    proc ble {subcommand args} {
+        error "invalid handle scale-7"
+    }
+} -body {
+    run_next_userdata_cmd
+    list \
+        $::comms_scale_disconnects \
+        $::de1(scale_device_handle) \
+        [llength $::de1(cmdstack)] \
+        [lindex [lindex $::de1(cmdstack) 0] 0]
+} -cleanup {
+    rename ble {}
+    rename ::comms_ble_real_for_scale_error_test ble
+} -result {1 0 1 {DE1: retained}}
+
+rename de1_send_state de1_send_state_real_for_pending_test
+proc de1_send_state {comment state} {
+    lappend ::comms_pending_replay_order idle
+    return 1
+}
+rename de1_send_shot_frames de1_send_shot_frames_real_for_pending_test
+proc de1_send_shot_frames args {
+    lappend ::comms_pending_replay_order profile
+    return 1
+}
+
+test pending-safety-replay-1.1 {pending Idle and profile restore wait for discovery and replay once in safety order} -setup {
+    set ::comms_pending_replay_order {}
+    set ::de1(device_handle) de1-new
+    set ::de1(suuid) service
+    set ::de1_state(Idle) 2
+    set ::de1(pending_idle_request) 1
+    set ::de1(pending_profile_restore) 1
+    unset -nocomplain ::sinstance(service)
+    unset -nocomplain ::de1(pending_safety_replay_after_id)
+} -body {
+    set first [replay_pending_safety_requests]
+    set timer $::de1(pending_safety_replay_after_id)
+    set initially_pending [expr {$timer in [after info]}]
+    set ::sinstance(service) 1
+    set second [replay_pending_safety_requests]
+    list \
+        $first \
+        $initially_pending \
+        $second \
+        $::comms_pending_replay_order \
+        [info exists ::de1(pending_idle_request)] \
+        [info exists ::de1(pending_profile_restore)] \
+        [info exists ::de1(pending_safety_replay_after_id)]
+} -result {0 1 1 {idle profile} 0 0 0}
+
+cleanupTests

@@ -675,7 +675,50 @@ proc next_espresso_step {} {
 }
 
 
+set ::pending_maintenance_token 0
+
+proc cancel_pending_maintenance {{restore_profile 1}} {
+	incr ::pending_maintenance_token
+	set had_pending_timer [info exists ::pending_maintenance_after_id]
+	if {$had_pending_timer} {
+		catch {after cancel $::pending_maintenance_after_id}
+		unset -nocomplain ::pending_maintenance_after_id
+	}
+	if {$had_pending_timer && $restore_profile} {
+		if {$::de1(device_handle) == 0 && ![espresso_simulation_active]} {
+			set ::de1(pending_profile_restore) 1
+		} else {
+			de1_send_shot_frames
+		}
+	}
+}
+
+proc run_pending_maintenance {token comment state} {
+	if {$token != $::pending_maintenance_token} {
+		return
+	}
+	unset -nocomplain ::pending_maintenance_after_id
+	if {$::de1(device_handle) == 0 && ![espresso_simulation_active]} {
+		set ::de1(pending_profile_restore) 1
+		msg -WARNING \
+			"Not sending delayed maintenance state '$comment' while disconnected; the espresso profile will be restored after reconnect"
+		ble_connect_to_de1
+		return
+	}
+	de1_send_state $comment $state
+}
+
+proc schedule_maintenance {comment state} {
+	# The caller has just queued the cold maintenance profile. Replacing an
+	# older maintenance timer must not immediately overwrite that new profile.
+	cancel_pending_maintenance 0
+	set token $::pending_maintenance_token
+	set ::pending_maintenance_after_id \
+		[after 1000 [list run_pending_maintenance $token $comment $state]]
+}
+
 proc start_refill_kit {} {
+	cancel_pending_maintenance
 	msg -NOTICE "Tell DE1 to start REFILL"
 	set ::de1(timer) 0
 	set ::de1(volume) 0
@@ -704,7 +747,7 @@ proc start_decaling {} {
 	de1_send_pre_maintenance_profile
 	# wait ~1s so the firmware has applied the 1°C goal before we request the
 	# state, otherwise the first (cold) Descale request is sometimes refused
-	after 1000 [list de1_send_state "descale" $::de1_state(Descale)]
+	schedule_maintenance "descale" $::de1_state(Descale)
 
 	if {!$::has_bluetooth} {
 		#after [expr {1000 * $::settings(steam_max_time)}] {page_display_change "steam" "off"}
@@ -723,7 +766,7 @@ proc start_air_purge {} {
 	de1_send_pre_maintenance_profile
 	# wait ~1s so the firmware has applied the 1°C goal before we request the
 	# state, otherwise the first (cold) AirPurge request is sometimes refused
-	after 1000 [list de1_send_state "air purge" $::de1_state(AirPurge)]
+	schedule_maintenance "air purge" $::de1_state(AirPurge)
 
 	if {!$::has_bluetooth} {
 		#after [expr {1000 * $::settings(steam_max_time)}] {page_display_change "steam" "off"}
@@ -743,7 +786,7 @@ proc start_cleaning {} {
 	de1_send_pre_maintenance_profile
 	# wait ~1s so the firmware has applied the 1°C goal before we request the
 	# state, otherwise the first (cold) Clean request is sometimes refused
-	after 1000 [list de1_send_state "clean" $::de1_state(Clean)]
+	schedule_maintenance "clean" $::de1_state(Clean)
 
 	if {!$::has_bluetooth} {
 		after 200 [list update_de1_state "$::de1_state(Clean)\x5"]
@@ -757,11 +800,13 @@ proc reset_gui_starting_hot_water_rinse {} {
 }
 
 proc start_hot_water_rinse {} {
+	cancel_pending_maintenance
 	# here for backward compatiblity only
 	start_flush
 }
 
 proc start_flush {} {
+	cancel_pending_maintenance
 
 	if {$::settings(go_idle_before_all_operations) == 1} {
 		msg -NOTICE "Tell DE1 to go idel before HOT WATER RINSE (flush)"
@@ -788,6 +833,7 @@ proc start_flush {} {
 }
 
 proc start_steam_rinse {} {
+	cancel_pending_maintenance
 	set ::de1(timer) 0
 	set ::de1(volume) 0
 
@@ -828,6 +874,7 @@ proc reset_gui_starting_steam {} {
 }
 
 proc start_steam {} {
+	cancel_pending_maintenance
 
 	if {$::settings(go_idle_before_all_operations) == 1} {
 		msg -NOTICE "Tell DE1 to go idle before steam"
@@ -954,6 +1001,14 @@ proc espresso_simulation_active {} {
 }
 
 proc start_espresso {} {
+	cancel_pending_maintenance
+
+	set validation [::profile::validate_current_settings]
+	if {![dict get $validation valid]} {
+		msg -ERROR "Refusing to START espresso with an invalid profile: [dict get $validation message]"
+		catch {popup [dict get $validation message]}
+		return
+	}
 
 	if {$::settings(start_espresso_only_if_scale_connected) == 1 && $::de1(scale_device_handle) == 0 && $::settings(scale_bluetooth_address) != ""} {
 		msg -WARNING "Refusing to START espresso without the scale being connected"
@@ -1004,6 +1059,7 @@ proc start_next_step {} {
 	if {$::de1_substate_types($::de1(substate)) != "preinfusion" \
 	 && $::de1_substate_types($::de1(substate)) != "pouring" } {
 		msg -INFO "Espresso heating, skipping moving on"
+		return
 	}
 
 	msg -NOTICE "Tell DE1 to go to next frame"
@@ -1021,6 +1077,7 @@ proc reset_gui_starting_hotwater {} {
 }
 
 proc start_water {} {
+	cancel_pending_maintenance
 
 	if {$::settings(go_idle_before_all_operations) == 1} {
 		msg -NOTICE "Tell DE1 to go idle before hot water"
@@ -1053,6 +1110,7 @@ proc start_water {} {
 }
 
 proc start_idle {} {
+	cancel_pending_maintenance
 
 	msg -NOTICE "Tell DE1 to start to go IDLE (and stop whatever it is doing)"
 
@@ -1063,7 +1121,14 @@ proc start_idle {} {
 	}
 
 	if {$::de1(device_handle) == 0} {
-		update_de1_state "$::de1_state(Idle)\x0"
+		if {[espresso_simulation_active]} {
+			update_de1_state "$::de1_state(Idle)\x0"
+			return
+		}
+		set ::de1(pending_idle_request) 1
+		msg -WARNING \
+			"Could not send Idle while disconnected; reconnecting to retry it"
+		catch {popup [translate_toast "Stop could not be sent; reconnecting"]}
 		ble_connect_to_de1
 		return
 	}
@@ -1112,6 +1177,7 @@ proc unset_sent_scheduled_idle {} {
 }
 
 proc start_schedIdle {} {
+	cancel_pending_maintenance
 	msg -NOTICE "Tell DE1 to start to go IDLE from a scheduler call"
 
 	# Ensure we are not locking the screen during use.
@@ -1151,6 +1217,7 @@ proc start_schedIdle {} {
 
 
 proc start_sleep {} {
+	cancel_pending_maintenance
 
 	# obsolete, now done in fw
 	#if {$::settings(refill_check_at_sleep) == 1} {

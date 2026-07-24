@@ -2109,25 +2109,17 @@ proc stop_scanner {} {
 		return
 	}
 
-	if {$::de1(device_handle) == 0} {
-		# don't stop scanning if there is no DE1 connection
-		after 30000 stop_scanner
-		return
-	}
-
 	set ::scanning 0
 	::bt::msg -NOTICE "Stopping ble_scanner from ::stop_scanner"
-	ble stop $::ble_scanner
+	if {[catch {ble stop $::ble_scanner} err]} {
+		::bt::msg -WARNING "Could not stop BLE scanner: $err"
+	}
 }
 
 proc bluetooth_connect_to_devices {} {
 
 	#@return
 	::bt::msg -NOTICE "bluetooth_connect_to_devices"
-
-	if {$::android != 1} {
-		ble_connect_to_de1
-	}
 
 	if {$::settings(bluetooth_address) != ""} {
 
@@ -2201,22 +2193,25 @@ proc ble_connect_to_de1 {} {
 		# if no bluetooth address set, then don't try to connect
 		return ""
 	}
+	if {$::currently_connecting_de1_handle != 0} {
+		::bt::msg -NOTICE "A DE1 connection attempt is already in progress"
+		return 1
+	}
 
 	set ::de1(connect_time) 0
 	set ::de1(scanning) 0
 
 	if {$::de1(device_handle) != "0"} {
+		set old_handle $::de1(device_handle)
+		::bt::msg -NOTICE "disconnecting from DE1"
+		catch {ble close $old_handle}
+		set ::de1(device_handle) "0"
 		catch {
-			::bt::msg -NOTICE "disconnecting from DE1"
-			ble close $::de1(device_handle)
-			set ::de1(device_handle) "0"
 			::de1::event::apply::on_disconnect_callbacks \
 				[dict create event_time [expr {[clock milliseconds] / 1000.0}]]
-			after 1000 ble_connect_to_de1
 		}
-		catch {
-			#ble unpair $::settings(bluetooth_address)
-		}
+		after 1000 ble_connect_to_de1
+		return 1
 	}
 	set ::de1(device_handle) 0
 
@@ -2531,20 +2526,34 @@ proc de1_ble_handler { event data } {
 					}
 				}
 			}
-			connection {
-				if {$state eq "disconnected"} {
-					if {$address == $::settings(bluetooth_address)} {
-						# fall back to scanning
+				connection {
+					if {$state eq "disconnected"} {
+						if {$address == $::settings(bluetooth_address)} {
+							# fall back to scanning
 
-						de1_disconnect_handler $handle
+							if {$handle == $::de1(device_handle) ||
+									$handle == $::currently_connecting_de1_handle} {
+								de1_disconnect_handler $handle
+							} else {
+								::bt::msg -WARNING \
+									"Ignoring stale DE1 disconnect for handle '$handle'"
+								catch {ble close $handle}
+							}
 
-					} elseif {$address == $::settings(scale_bluetooth_address)} {
-						set ::de1(wrote) 0
-						::bt::msg -NOTICE "scale $::settings(scale_type) disconnected $data_for_log"
+						} elseif {$address == $::settings(scale_bluetooth_address)} {
+							if {$handle == $::de1(scale_device_handle) ||
+									$handle == $::currently_connecting_scale_handle} {
+								set ::de1(wrote) 0
+								::bt::msg -NOTICE \
+									"scale $::settings(scale_type) disconnected $data_for_log"
+								scale_disconnect_handler $handle
+							} else {
+								::bt::msg -WARNING \
+									"Ignoring stale scale disconnect for handle '$handle'"
+								catch {ble close $handle}
+							}
 
-						scale_disconnect_handler $handle
-
-					}
+						}
 				} elseif {$state eq "scanning"} {
 					set ::scanning 1
 					::bt::msg -DEBUG "de1_ble_handler is scanning"
@@ -2722,10 +2731,13 @@ proc de1_ble_handler { event data } {
 
 						::device::scale::event::apply::on_connect_callbacks $event_dict
 
-					} else {
-						::bt::msg -ERROR "doubled connection notification from $address, already connected with $address"
-						#ble close $handle
-					}
+						} else {
+							::bt::msg -ERROR "doubled connection notification from $address, already connected with $address"
+							if {$handle != $::de1(device_handle) &&
+									$handle != $::de1(scale_device_handle)} {
+								catch {ble close $handle}
+							}
+						}
 
 
 				} else {
@@ -3344,7 +3356,7 @@ proc calibration_ble_received {value} {
 
 proc enable_de1_reconnect {} {
 	::bt::msg -NOTICE "enable_de1_reconnect"
-	set ::de1(disable_de1_reconnect) 1
+	set ::de1(disable_de1_reconnect) 0
 	ble_connect_to_de1
 }
 

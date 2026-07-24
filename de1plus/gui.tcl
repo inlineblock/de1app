@@ -1858,6 +1858,36 @@ proc update_de1_plus_flow_explanation_chart { {context {}} } {
 
 proc update_de1_plus_advanced_explanation_chart { {context {}} } {
 
+	set validation [::profile::validate_advanced_shot [ifexists ::settings(advanced_shot)]]
+	set total_seconds 0
+	if {[dict get $validation valid]} {
+		set total_seconds [dict get $validation total_seconds]
+	}
+
+	unset -nocomplain props
+	catch {array set props [lindex $::settings(advanced_shot) 0]}
+	set first_temperature [ifexists props(temperature)]
+	if {![::profile::finite_number $first_temperature first_temperature] ||
+			$first_temperature < 0 || $first_temperature > 105} {
+		set first_temperature 0
+	}
+
+	# Do not expose bound, quadratically-smoothed BLT vectors to a profile whose
+	# entire X axis is zero while it is being edited. Keep the profile untouched;
+	# validation will explain the problem when the user tries to save or send it.
+	if {$total_seconds <= 0} {
+		espresso_de1_explanation_chart_elapsed set {0 1}
+		espresso_de1_explanation_chart_elapsed_flow set {0 1}
+		espresso_de1_explanation_chart_pressure set {0 0}
+		espresso_de1_explanation_chart_flow set {0 0}
+		espresso_de1_explanation_chart_temperature set [list $first_temperature $first_temperature]
+		espresso_de1_explanation_chart_temperature_10 set \
+			[list [expr {$first_temperature / 10.0}] [expr {$first_temperature / 10.0}]]
+		espresso_de1_explanation_chart_selected_step set {-1 -1}
+		set ::settings(espresso_max_time) 0
+		return
+	}
+
 	set seconds 0
 	espresso_de1_explanation_chart_pressure append 0
 	espresso_de1_explanation_chart_flow append 0
@@ -1865,9 +1895,6 @@ proc update_de1_plus_advanced_explanation_chart { {context {}} } {
 	espresso_de1_explanation_chart_elapsed_flow append 0
 	espresso_de1_explanation_chart_selected_step append -1
 	
-	# first step temp
-	array set props [lindex $::settings(advanced_shot) 0]
-
 	if {[ifexists props(temperature)] == ""} {
 		msg -ERROR "Empty props(temperature) received by update_de1_plus_advanced_explanation_chart"
 		return
@@ -2040,6 +2067,7 @@ proc ui_startup {} {
 	catch { option add *Graph.redrawDuty 1.0 }
 
 	load_settings
+	recover_invalid_profile_settings
 
 	# iWish (iPad / Catalyst): fill the device's native screen.  iWish reports the
 	# real display size via Tk's winfo; de1app's 0-10000 coordinate space scales to
@@ -2062,6 +2090,12 @@ proc ui_startup {} {
 
 	#::profile::sync_from_legacy	
 	setup_environment
+
+	if {[info exists ::profile_recovery_message]} {
+		set recovery_message $::profile_recovery_message
+		unset ::profile_recovery_message
+		after 1000 [list popup $recovery_message]
+	}
 
 	bluetooth_connect_to_devices
 
@@ -2714,6 +2748,11 @@ proc fill_god_shots_listbox {} {
 }
 
 
+proc finish_god_shot_save {name widget} {
+	set ::settings(god_espresso_name) $name
+	catch {$widget icursor 999}
+}
+
 proc save_to_god_shots {} {
 	if {$::settings(god_espresso_name) == [translate "Saved"] || $::settings(god_espresso_name) == [translate "Updated"] || $::settings(god_espresso_name) == [translate "Ok"]} {
 		return
@@ -2776,7 +2815,9 @@ proc save_to_god_shots {} {
 
 	god_shot_save
 
-	after 1000 "set ::settings(god_espresso_name) \{$::settings(god_espresso_name)\}; $::globals(widget_god_shot_save) icursor 999"
+	after 1000 [list finish_god_shot_save \
+		$::settings(god_espresso_name) \
+		$::globals(widget_god_shot_save)]
 	set ::settings(god_espresso_name) $msg
 
 }

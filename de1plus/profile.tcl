@@ -8,6 +8,145 @@ namespace eval ::profile {
     variable current {}
     variable profile_version 2
 
+    proc validation_result {valid message {total_seconds 0}} {
+        return [dict create valid $valid message $message total_seconds $total_seconds]
+    }
+
+    proc finite_number {value result_var} {
+        upvar 1 $result_var result
+
+        if {[catch {
+            set result [expr {double($value)}]
+            set rendered [format %.17g $result]
+        }]} {
+            return 0
+        }
+
+        if {[string match -nocase "*nan*" $rendered] ||
+                [string match -nocase "*inf*" $rendered]} {
+            return 0
+        }
+        return 1
+    }
+
+    proc validate_advanced_shot {advanced_shot} {
+        if {[catch {set frame_count [llength $advanced_shot]}]} {
+            return [validation_result 0 "The profile step list is malformed."]
+        }
+        if {$frame_count == 0} {
+            return [validation_result 0 "The profile must contain at least one step."]
+        }
+        if {$frame_count > 20} {
+            return [validation_result 0 "The espresso machine supports at most 20 profile steps."]
+        }
+
+        set total_seconds 0.0
+        set step_number 0
+        foreach step $advanced_shot {
+            incr step_number
+            unset -nocomplain props
+            if {[catch {array set props $step}]} {
+                return [validation_result 0 "Step $step_number is malformed."]
+            }
+
+            foreach field {temperature seconds volume pump sensor transition exit_if} {
+                if {![info exists props($field)] || $props($field) eq ""} {
+                    return [validation_result 0 "Step $step_number is missing $field."]
+                }
+            }
+
+            if {![finite_number $props(temperature) temperature] ||
+                    $temperature < 0 || $temperature > 105} {
+                return [validation_result 0 "Step $step_number temperature must be between 0 and 105°C."]
+            }
+            if {![finite_number $props(seconds) seconds] ||
+                    $seconds < 0 || $seconds > 127} {
+                return [validation_result 0 "Step $step_number time must be between 0 and 127 seconds."]
+            }
+            if {![finite_number $props(volume) volume] ||
+                    $volume < 0 || $volume > 1023} {
+                return [validation_result 0 "Step $step_number volume must be between 0 and 1023 mL."]
+            }
+            set total_seconds [expr {$total_seconds + $seconds}]
+
+            if {$props(pump) ni {flow pressure}} {
+                return [validation_result 0 "Step $step_number has an unknown pump mode."]
+            }
+            if {$props(sensor) ni {coffee water}} {
+                return [validation_result 0 "Step $step_number has an unknown temperature sensor."]
+            }
+            if {$props(transition) ni {fast smooth}} {
+                return [validation_result 0 "Step $step_number has an unknown transition mode."]
+            }
+
+            set setpoint_field $props(pump)
+            if {![info exists props($setpoint_field)] ||
+                    ![finite_number $props($setpoint_field) setpoint] ||
+                    $setpoint < -0.000000001 || $setpoint > 15.9375} {
+                return [validation_result 0 "Step $step_number $setpoint_field must be between 0 and 15.9375."]
+            }
+
+            if {![string is boolean -strict $props(exit_if)]} {
+                return [validation_result 0 "Step $step_number has an invalid move-on setting."]
+            }
+            if {[string is true -strict $props(exit_if)]} {
+                if {![info exists props(exit_type)] ||
+                        $props(exit_type) ni {pressure_under pressure_over flow_under flow_over}} {
+                    return [validation_result 0 "Step $step_number has an invalid move-on condition."]
+                }
+                set exit_field "exit_$props(exit_type)"
+                if {![info exists props($exit_field)] ||
+                        ![finite_number $props($exit_field) exit_value] ||
+                        $exit_value < 0 || $exit_value > 15.9375} {
+                    return [validation_result 0 "Step $step_number move-on value must be between 0 and 15.9375."]
+                }
+            }
+
+            if {[info exists props(max_flow_or_pressure)] &&
+                    $props(max_flow_or_pressure) ne ""} {
+                if {![finite_number $props(max_flow_or_pressure) limiter] ||
+                        $limiter < 0 || $limiter > 15.9375} {
+                    return [validation_result 0 "Step $step_number has an invalid limiter."]
+                }
+                if {$limiter != 0 &&
+                        (![info exists props(max_flow_or_pressure_range)] ||
+                        ![finite_number $props(max_flow_or_pressure_range) limiter_range] ||
+                        $limiter_range < 0 || $limiter_range > 15.9375)} {
+                    return [validation_result 0 "Step $step_number has an invalid limiter range."]
+                }
+            }
+        }
+
+        if {$total_seconds <= 0} {
+            return [validation_result 0 \
+                "At least one step must last longer than 0 seconds. Individual zero-second transition steps are allowed." \
+                $total_seconds]
+        }
+        return [validation_result 1 "" $total_seconds]
+    }
+
+    proc validate_settings {settings_var} {
+        upvar 1 $settings_var source_settings
+        if {[catch {
+            set profile_type [fix_profile_type [ifexists source_settings(settings_profile_type)]]
+            if {$profile_type eq "settings_2b"} {
+                array set profile [flow_to_advanced_list source_settings]
+            } elseif {$profile_type eq "settings_2c"} {
+                array set profile [settings_to_advanced_list source_settings]
+            } else {
+                array set profile [pressure_to_advanced_list source_settings]
+            }
+            set result [validate_advanced_shot $profile(advanced_shot)]
+        } err]} {
+            return [validation_result 0 "The profile could not be prepared: $err"]
+        }
+        return $result
+    }
+
+    proc validate_current_settings {} {
+        return [validate_settings ::settings]
+    }
+
     proc pressure_to_advanced_list { {settingsvar ::settings} } {
         upvar $settingsvar source_var
 
@@ -298,7 +437,7 @@ namespace eval ::profile {
             lappend temp_advanced(advanced_shot) $hold
         }
 
-        if {$temp_advanced(espresso_hold_time) > 0} {
+        if {$temp_advanced(espresso_decline_time) > 0} {
             set decline [list \
                 name "decline" \
                 temperature $temp_advanced(espresso_temperature_3) \
@@ -372,15 +511,8 @@ namespace eval ::profile {
     }
 
     proc escape_for_huddle {data} {
-        # Replace problematic characters
-        set data [string map {
-            \" \\\"
-            \\ \\\\
-            \t "\\t"
-            \n "\\n"
-            \r "\\r"
-        } $data]
-        
+        # Huddle owns JSON escaping. Pre-escaping here survives a JSON
+        # round-trip as literal backslashes and corrupts user-visible text.
         return $data
     }
 
@@ -407,6 +539,7 @@ namespace eval ::profile {
             ]
             
             if {[ifexists props(exit_if)] == 1} {
+                set exit_type ""
                 if {[ifexists props(exit_type)] == "pressure_under"} {
                     set exit_type "pressure"
                     set exit_condition "under"
@@ -424,7 +557,12 @@ namespace eval ::profile {
                     set exit_condition "over"
                     set exit_value $props(exit_flow_over)
                 }
-                huddle append huddle_step exit [huddle create type $exit_type condition $exit_condition value $exit_value]
+                if {$exit_type ne ""} {
+                    huddle append huddle_step exit [huddle create type $exit_type condition $exit_condition value $exit_value]
+                } else {
+                    msg -WARNING [namespace current] legacy_profile_to_v2: \
+                        "Ignoring an invalid move-on condition in step '[ifexists props(name)]'"
+                }
             }
             if {[ifexists props(max_flow_or_pressure)] >= 0 && [info exists props(max_flow_or_pressure_range)]} {
                 huddle append huddle_step limiter [huddle create value $props(max_flow_or_pressure) range $props(max_flow_or_pressure_range)]
@@ -474,10 +612,14 @@ namespace eval ::profile {
         set current $data
     }
 
-    proc save {filename} {
+    proc serialize {} {
         variable current
         sync_from_legacy
-        write_file $filename [huddle jsondump $current]
+        return [huddle jsondump $current]
+    }
+
+    proc save {filename} {
+        return [write_file $filename [serialize]]
     }
 
     proc all {} {
@@ -624,7 +766,28 @@ namespace eval ::profile {
                 upvar $src src_array
             }
         } elseif { $src_type eq "shot_file" || $src_type eq "profile_file" } {
-            set filepath [find_file $src 1]
+            if {$src_type eq "shot_file"} {
+                set filename $src
+                if {[file extension $filename] eq ""} {
+                    append filename ".shot"
+                }
+                if {[file pathtype $filename] eq "relative"} {
+                    if {[file dirname $filename] eq "."} {
+                        set filepath "[data_directory]/history/[file tail $filename]"
+                    } else {
+                        set filepath "[data_directory]/$filename"
+                    }
+                } else {
+                    set filepath $filename
+                }
+                if {![file exists $filepath]} {
+                    msg -WARNING [namespace current] read_legacy: \
+                        "shot file '$filename' not found"
+                    return
+                }
+            } else {
+                set filepath [find_file $src 1]
+            }
             if { $filepath eq {} } {
                 return
             }
@@ -642,17 +805,35 @@ namespace eval ::profile {
                 set src_array(profile_filename) [file rootname [file tail $filepath]]
             }
         } elseif { $src_type eq "list" } {
-            array set src_array [$src]
+            if {[catch {array set src_array $src} err]} {
+                msg -WARNING [namespace current] read_legacy: \
+                    "error parsing profile list: $err"
+                return
+            }
+        } else {
+            msg -WARNING [namespace current] read_legacy: \
+                "unknown source type '$src_type'"
+            return
         }
         
 #        msg -INFO [namespace current] read_profile: "reading file '$profile_path'"
         array set profile {}
     
         # Set defaults in case they are not defined in the source data 
-        set profile(final_desired_shot_volume_advanced_count_start) 0
-        set profile(espresso_temperature_steps_enabled) 0
-        set profile(settings_profile_type) "settings_2a"
-        set profile(beverage_type) "espresso"
+        array set profile {
+            final_desired_shot_volume_advanced_count_start 0
+            espresso_temperature_steps_enabled 0
+            settings_profile_type settings_2a
+            beverage_type espresso
+            profile_language en
+            preinfusion_flow_rate 4
+            maximum_pressure 0
+            maximum_flow 0
+            maximum_pressure_range_default 0.9
+            maximum_flow_range_default 1.0
+            maximum_pressure_range_advanced 0.6
+            maximum_flow_range_advanced 0.6
+        }
     
         if { [string is true $extra_vars] } {
             set profile_vars [concat [::profile_vars] profile_filename profile_to_save original_profile_title]
@@ -743,56 +924,99 @@ namespace eval ::profile {
     # Here we mimic what is done in proc select_profile (vars.tcl), but without using a saved profile.
     # Return 1 if the profile was successfully imported, and 0 otherwise.
     proc import_legacy { profile_list } {
-        if { [llength $profile_list] == 0 } {
+        if {[catch {set item_count [llength $profile_list]}] ||
+                $item_count == 0 || $item_count % 2 != 0} {
             msg -WARNING [namespace current] import_legacy: "profile_list is empty"
             return 0
         }
-        array set profile $profile_list
-        msg -INFO [namespace current] import_legacy: "importing profile '$profile(profile_title)'"
-        
-        # Predefine some settings that may be missing or were added later to profiles (we may find older profiles without these features)
-        set ::settings(preinfusion_flow_rate) 4
-        set ::settings(maximum_pressure) 0
-        set ::settings(maximum_flow) 0
-        unset -nocomplain ::settings(profile_video_help)
-        
-        # Read the profile variables from the shot and overwrite the settings
-        foreach fn [concat profile_filename [::profile_vars]] {
-            if { [info exists profile($fn)] } {
-                set ::settings($fn) $profile($fn)
-            } else {
-                set ::settings($fn) {}
-            }
+
+        unset -nocomplain supplied_profile
+        if {[catch {array set supplied_profile $profile_list} err] ||
+                ![info exists supplied_profile(profile_title)] ||
+                [string trim $supplied_profile(profile_title)] eq ""} {
+            msg -WARNING [namespace current] import_legacy: \
+                "invalid profile data: [ifexists err {missing profile title}]"
+            return 0
         }
-        
-        # Then modify a few things
-        if { ![info exists profile(profile_filename)] } {
-            set ::settings(profile_filename) [::profile::filename_from_title $profile(profile_title)] 
+
+        set normalized [read_legacy list $profile_list]
+        if {$normalized eq ""} {
+            return 0
         }
+        array set candidate $normalized
+        msg -INFO [namespace current] import_legacy: \
+            "importing profile '$candidate(profile_title)'"
+
+        if {$candidate(profile_filename) eq ""} {
+            set candidate(profile_filename) \
+                [::profile::filename_from_title $candidate(profile_title)]
+        } else {
+            # Imported/plugin-controlled metadata must never choose a path
+            # outside profiles/. Preserve a safe basename only.
+            set candidate(profile_filename) [::profile::filename_from_title \
+                [file rootname [file tail $candidate(profile_filename)]]]
+        }
+        if {$candidate(profile_filename) eq ""} {
+            msg -WARNING [namespace current] import_legacy: \
+                "profile title cannot produce a valid filename"
+            return 0
+        }
+
         # ensure the profile is saved under the new name and not duplicated if saved several times
-        set ::settings(profile) $::settings(profile_title)
-        set ::settings(original_profile_title) $profile(profile_title)
-        set ::settings(profile_to_save) $profile(profile_title)
-        
+        set candidate(profile) $candidate(profile_title)
+        set candidate(original_profile_title) $candidate(profile_title)
+        set candidate(profile_to_save) $candidate(profile_title)
+        set candidate(profile_hide) 0
+        set candidate(settings_profile_type) \
+            [::profile::fix_profile_type $candidate(settings_profile_type)]
+
+        set validation [validate_settings candidate]
+        if {![dict get $validation valid]} {
+            msg -WARNING [namespace current] import_legacy: \
+                "refusing invalid profile: [dict get $validation message]"
+            catch {popup [dict get $validation message]}
+            return 0
+        }
+
+        unset -nocomplain previous_settings
+        array set previous_settings [array get ::settings]
+        apply_profile_settings candidate
         set ::settings(profile_has_changed) 1
-        set ::settings(profile_hide) 0
-    
-        # Ensure the profile type follows the latest app standard values
-        set ::settings(settings_profile_type) [::profile::fix_profile_type $::settings(settings_profile_type)]
-        
-        # Make sure the presets/profile editing GUI pages are updated to reflect the changes 
+        unset -nocomplain ::settings(profile_video_help)
+
+        # Make sure the presets/profile editing GUI pages are updated to reflect the changes.
         set fn [::profile::find_file $::settings(profile_filename) 1]
         if { $fn eq "" } {
             msg -INFO [namespace current] import_legacy: "no saved profile matches imported profile filename '$::settings(profile_filename)', creating it"
-            save_profile
+            if {![save_profile 0]} {
+                array unset ::settings
+                array set ::settings [array get previous_settings]
+                msg -ERROR [namespace current] import_legacy: \
+                    "could not save imported profile"
+                return 0
+            }
         } else {
             # Ensure the profile is shown in the presets list, so it can be selected. Only way to do this, with how the 
             # default skin works, is to modify the profile file. Preserve the sorting order of the lines in the original
             # profile file.
-            array set saved_profile [encoding convertfrom utf-8 [read_binary_file $fn]]
-            if { ![info exists saved_profile(profile_hide)] || $saved_profile(profile_hide) == 1 } {
-                msg -INFO [namespace current] import_legacy: "unhiding profile '$::settings(profile)'"
-                ::profile::modify_legacy $fn {profile_hide 0}
+            unset -nocomplain saved_profile
+            if {[catch {
+                array set saved_profile \
+                    [encoding convertfrom utf-8 [read_binary_file $fn]]
+                if { ![info exists saved_profile(profile_hide)] ||
+                        $saved_profile(profile_hide) == 1 } {
+                    msg -INFO [namespace current] import_legacy: \
+                        "unhiding profile '$::settings(profile)'"
+                    if {![::profile::modify_legacy $fn {profile_hide 0}]} {
+                        error "could not unhide the existing profile"
+                    }
+                }
+            } err]} {
+                array unset ::settings
+                array set ::settings [array get previous_settings]
+                msg -ERROR [namespace current] import_legacy: \
+                    "could not inspect existing profile '$fn': $err"
+                return 0
             }
         }
         
@@ -808,8 +1032,14 @@ namespace eval ::profile {
         # As of v1.3 people can start an espresso from the group head, which means the just imported profile needs to sent 
         # right away to the DE1, in case the person taps the GH button to start espresso w/o leaving DYE.
         send_de1_settings_soon
-        
-        ::save_settings
+
+        if {![::save_settings]} {
+            array unset ::settings
+            array set ::settings [array get previous_settings]
+            msg -ERROR [namespace current] import_legacy: \
+                "could not persist imported profile"
+            return 0
+        }
         dui say [translate "Profile imported"]
         return 1
     }

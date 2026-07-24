@@ -1287,7 +1287,14 @@ proc save_settings {} {
     set compare_settings 1
 
     if {$compare_settings == 1} {
-        array set ::settings_saved [encoding convertfrom utf-8 [read_binary_file [settings_filename]]]
+        unset -nocomplain ::settings_saved
+        if {[catch {
+            array set ::settings_saved \
+                [encoding convertfrom utf-8 [read_binary_file [settings_filename]]]
+        } err]} {
+            msg -WARNING "Could not parse previous settings while saving: $err"
+            unset -nocomplain ::settings_saved
+        }
 
         foreach k [lsort [array names ::settings]] {
             set v $::settings($k)
@@ -1300,7 +1307,30 @@ proc save_settings {} {
     }
 
     msg -INFO "saving settings"
-    save_array_to_file ::settings [settings_filename]
+    set validation [::profile::validate_current_settings]
+    if {[dict get $validation valid]} {
+        remember_valid_profile_settings
+        set write_success \
+            [save_array_to_file ::settings [settings_filename]]
+    } elseif {[array exists ::last_valid_profile_settings]} {
+        msg -WARNING "Current profile is invalid; preserving the last valid profile in settings.tdb: [dict get $validation message]"
+        array set settings_to_persist [array get ::settings]
+        foreach var [profile_persistence_vars] {
+            unset -nocomplain settings_to_persist($var)
+            if {[info exists ::last_valid_profile_settings($var)]} {
+                set settings_to_persist($var) $::last_valid_profile_settings($var)
+            }
+        }
+        set write_success \
+            [save_array_to_file settings_to_persist [settings_filename]]
+    } else {
+        msg -ERROR "Refusing to persist settings without a valid espresso profile: [dict get $validation message]"
+        return 0
+    }
+    if {!$write_success} {
+        msg -ERROR "Could not persist settings to '[settings_filename]'"
+        return 0
+    }
 
     catch {
         update_temperature_charts_y_axis
@@ -1308,6 +1338,39 @@ proc save_settings {} {
     #save_settings_to_de1
     # john not sure what this is for since we're receiving hot water notifications
     #de1_read_hotwater
+    return 1
+}
+
+proc load_settings_file_contents {settings_path settings_file_contents} {
+    unset -nocomplain loaded_settings
+    if {![catch {array set loaded_settings $settings_file_contents} err]} {
+        array set ::settings [array get loaded_settings]
+        return 1
+    }
+
+    set backup_path \
+        "${settings_path}.corrupt.[clock format [clock seconds] -format %Y%m%dT%H%M%S].[pid]"
+    if {[catch {file copy -force $settings_path $backup_path} backup_err]} {
+        msg -ERROR "Malformed settings file could not be backed up: $backup_err"
+        set backup_path ""
+    }
+
+    msg -ERROR "Ignoring malformed settings file '$settings_path': $err"
+    set backup_note ""
+    if {$backup_path ne ""} {
+        set backup_note \
+            "; the damaged file was preserved as [file tail $backup_path]"
+    }
+    set ::profile_recovery_message \
+        "The app's settings file was damaged and could not be loaded. Safe defaults were restored${backup_note}."
+
+    # Replace the malformed file now so an app restart cannot enter the same
+    # startup loop. save_array_to_file writes through a sibling temporary file
+    # and atomically renames it into place.
+    if {![save_array_to_file ::settings $settings_path]} {
+        msg -ERROR "Could not replace malformed settings file '$settings_path'"
+    }
+    return 0
 }
 
 proc load_settings {} {
@@ -1321,7 +1384,9 @@ proc load_settings {} {
 
     set tablet_model "[ifexists osbuildinfo(manufacturer)] [ifexists osbuildinfo(model)]"
 
-    set settings_file_contents [encoding convertfrom utf-8 [read_binary_file [settings_filename]]]    
+    set settings_path [settings_filename]
+    set settings_file_contents \
+        [encoding convertfrom utf-8 [read_binary_file $settings_path]]
 
 
     if {[string length $settings_file_contents] == 0} {
@@ -1335,10 +1400,9 @@ proc load_settings {} {
             # not clear if this is still needed
         }
     } else {
-        array set ::settings $settings_file_contents
-
-        msg -NOTICE "OS build info: $osbuildinfo_string"
-
+        if {[load_settings_file_contents $settings_path $settings_file_contents]} {
+            msg -NOTICE "OS build info: $osbuildinfo_string"
+        }
     }
 
     if {[ifexists ::settings(tablet_model)] != $tablet_model} {

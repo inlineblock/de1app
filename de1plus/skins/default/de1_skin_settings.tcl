@@ -36,6 +36,12 @@ proc show_original_profile_editor {} {
 
 proc exit_settings_pages {args} {
     if {$args eq "ok" || $args eq "save"} {
+        set validation [::profile::validate_current_settings]
+        if {![dict get $validation valid]} {
+            msg -ERROR "Not leaving settings with an invalid profile: [dict get $validation message]"
+            popup [dict get $validation message]
+            return 0
+        }
         save_settings_to_de1
         set_alarms_for_de1_wake_sleep
         say [translate {save}] $::settings(sound_button_in)
@@ -857,6 +863,7 @@ proc tap_pressure_text_label {} {
 
 proc temp_entry_callback { {discard {}} } {
 	set ::current_adv_step(temperature) [fahrenheit_to_celsius $::fahrenheit_water]
+	range_check_variable ::current_adv_step(temperature) 0 105
 	save_current_adv_shot_step
 	profile_has_changed_set
 }
@@ -869,7 +876,7 @@ proc callback_after_adv_profile_data_entry  { {discard {}} } {
 
 # tap temperature label to do data entry
 if {$::settings(enable_fahrenheit) == 1} {
-	add_de1_button "settings_2c" { set ::fahrenheit_water [round_to_integer [celsius_to_fahrenheit $::current_adv_step(temperature)]]; profile_has_changed_set; dui page open_dialog dui_number_editor ::fahrenheit_water -n_decimals 0 -min 0 -max [celsius_to_fahrenheit 105]  -smallincrement 1 -bigincrement 10 -use_biginc 1 -page_title [translate "Temperature"] -previous_values [::dui::pages::dui_number_editor::get_previous_values temperature] -return_callback "::dui::pages::dui_number_editor::save_previous_value temp_entry_callback temperature"  } 980 650 1150 780 ""   
+	add_de1_button "settings_2c" { set ::fahrenheit_water [round_to_integer [celsius_to_fahrenheit $::current_adv_step(temperature)]]; profile_has_changed_set; dui page open_dialog dui_number_editor ::fahrenheit_water -n_decimals 0 -min [celsius_to_fahrenheit 0] -max [celsius_to_fahrenheit 105]  -smallincrement 1 -bigincrement 10 -use_biginc 1 -page_title [translate "Temperature"] -previous_values [::dui::pages::dui_number_editor::get_previous_values temperature] -return_callback "::dui::pages::dui_number_editor::save_previous_value temp_entry_callback temperature"  } 980 650 1150 780 ""
 } else {
 	add_de1_button "settings_2c" { profile_has_changed_set; dui page open_dialog dui_number_editor ::current_adv_step(temperature) -n_decimals 1 -min 0 -max 105 -default $::current_adv_step(temperature) -smallincrement 0.5 -bigincrement 10 -use_biginc 1 -page_title [translate "Temperature"] -previous_values [::dui::pages::dui_number_editor::get_previous_values temperature] -return_callback "::dui::pages::dui_number_editor::save_previous_value callback_after_adv_profile_data_entry temperature"  } 980 650 1150 780 ""   
 }

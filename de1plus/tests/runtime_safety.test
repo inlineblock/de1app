@@ -1,0 +1,330 @@
+package require tcltest 2
+namespace import ::tcltest::*
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+foreach {package version} {
+    de1_logging 1.2
+    de1_metadata 1.0
+    struct::set 1.0
+    de1_comms 1.1
+    de1_device_scale 1.0
+    tkblt 1.0
+} {
+    package provide $package $version
+}
+
+proc msg args {}
+proc translate value {return $value}
+proc translate_toast value {return $value}
+namespace eval ::logging {
+    proc ble_log_enabled args {return 0}
+    proc default_logger args {}
+}
+proc ifexists {name {default ""}} {
+    upvar 1 $name value
+    if {[info exists value]} {
+        return $value
+    }
+    return $default
+}
+
+source [file join $de1plus_dir updater.tcl]
+source [file join $de1plus_dir utils.tcl]
+source [file join $de1plus_dir dui.tcl]
+
+test malformed-settings-recovery-1.1 {a truncated settings file is backed up and atomically replaced} -setup {
+    set temp_dir [makeDirectory settings-recovery]
+    set settings_path [file join $temp_dir settings.tdb]
+    write_file $settings_path {valid_key valid_value orphan}
+    array unset ::settings
+    array set ::settings {safe_default retained}
+    unset -nocomplain ::profile_recovery_message
+} -body {
+    set contents [read_binary_file $settings_path]
+    set loaded [load_settings_file_contents $settings_path $contents]
+    set replacement [read_binary_file $settings_path]
+    unset -nocomplain parsed
+    set replacement_valid [expr {![catch {array set parsed $replacement}]}]
+    list \
+        $loaded \
+        $::settings(safe_default) \
+        $replacement_valid \
+        [llength [glob -nocomplain "${settings_path}.corrupt.*"]] \
+        [info exists ::profile_recovery_message] \
+        [llength [glob -nocomplain "${settings_path}.tmp.*"]]
+} -cleanup {
+    removeDirectory $temp_dir
+} -result {0 retained 1 1 1 0}
+
+test atomic-write-1.1 {atomic writer replaces content and removes its sibling temporary file} -setup {
+    set temp_dir [makeDirectory atomic-write]
+    set target [file join $temp_dir value.tdb]
+    write_file $target old
+} -body {
+    list \
+        [write_file_atomic $target new] \
+        [string trim [read_binary_file $target]] \
+        [llength [glob -nocomplain "${target}.tmp.*"]]
+} -cleanup {
+    removeDirectory $temp_dir
+} -result {1 new 0}
+
+test dui-sound-exists-1.1 {registered sound names are looked up by value} -setup {
+    set sound_file [makeFile beep sound.ogg]
+} -body {
+    dui sound set button_in $sound_file
+    list [dui sound exists button_in] [dui sound exists missing]
+} -cleanup {
+    removeFile $sound_file
+} -result {1 0}
+
+rename ::dui::canvas ::dui::canvas_real_for_test
+proc ::dui::canvas {} {
+    if {[ifexists ::runtime_canvas_lookup_fails 0]} {
+        error "injected canvas lookup failure"
+    }
+    return ::runtime_test_canvas
+}
+proc ::runtime_test_canvas {subcommand args} {
+    if {$subcommand ni {itemconfig itemconfigure itemcget}} {
+        error "unexpected canvas command $subcommand"
+    }
+    if {$subcommand eq "itemcget"} {
+        return black
+    }
+    lappend ::runtime_canvas_calls [list $subcommand {*}$args]
+}
+
+test pressfill-timing-1.1 {implicit pressfill stages advance the real maximum delay} -setup {
+    set ::runtime_after_calls {}
+    set ::runtime_canvas_calls {}
+    rename after ::runtime_real_after
+    proc after {delay args} {
+        lappend ::runtime_after_calls [list $delay {*}$args]
+        return "mock-after-[llength $::runtime_after_calls]"
+    }
+} -body {
+    ::dui::item::_process_pressfill sample black {red 40 blue}
+    lmap call $::runtime_after_calls {lindex $call 0}
+} -cleanup {
+    rename after {}
+    rename ::runtime_real_after after
+} -result {40 80}
+
+rename ::dui::page::current ::dui::page::current_real_for_test
+rename ::dui::page::actions ::dui::page::actions_real_for_test
+rename ::dui::page::get_namespace ::dui::page::get_namespace_real_for_test
+proc ::dui::page::current {} {return test_page}
+proc ::dui::page::actions {page event} {
+    if {$page eq "" && $event eq "update_vars"} {
+        return [::list {error "injected action failure"}]
+    }
+    return {}
+}
+proc ::dui::page::get_namespace page {return ""}
+
+test dui-refresh-reschedules-1.1 {one failed action cannot kill recurring dynamic updates} -setup {
+    set ::runtime_canvas_lookup_fails 0
+    set ::settings(timer_interval) malformed
+    set ::runtime_refresh_value before
+    set ::runtime_canvas_calls {}
+    set ::dui::page::pages_data(test_page,variables) \
+        [list item-1 {[set ::runtime_refresh_value after]}]
+    unset -nocomplain ::dui::page::variables_cache
+    array set ::dui::page::variables_cache {}
+    set ::dui::page::warned_variables {}
+    unset -nocomplain ::dui::page::update_onscreen_variables_alarm_handle
+} -body {
+    set code [catch {::dui::page::update_onscreen_variables} err]
+    set handle $::dui::page::update_onscreen_variables_alarm_handle
+    set pending [expr {$handle in [after info]}]
+    after cancel $handle
+    set cached [ifexists ::dui::page::variables_cache(item-1) missing]
+    list \
+        $code \
+        $pending \
+        $::runtime_refresh_value \
+        $cached \
+        $err
+} -result {0 1 after after {}}
+
+test dui-refresh-reschedules-1.2 {canvas lookup failure still leaves a replacement refresh scheduled} -setup {
+    set ::settings(timer_interval) 20
+    set ::runtime_canvas_lookup_fails 1
+    unset -nocomplain ::dui::page::update_onscreen_variables_alarm_handle
+} -body {
+    set code [catch {::dui::page::update_onscreen_variables} err]
+    set handle $::dui::page::update_onscreen_variables_alarm_handle
+    set pending [expr {$handle in [after info]}]
+    after cancel $handle
+    list $code $pending
+} -cleanup {
+    set ::runtime_canvas_lookup_fails 0
+} -result {0 1}
+
+set ::android 0
+set ::undroid 0
+source [file join $de1plus_dir bluetooth.tcl]
+
+rename ble_connect_to_de1 ble_connect_to_de1_real_for_test
+proc ble_connect_to_de1 {} {
+    incr ::runtime_connect_calls
+    return 1
+}
+
+test reconnect-enable-1.1 {firmware recovery genuinely re-enables reconnect} -setup {
+    set ::runtime_connect_calls 0
+    array set ::de1 {disable_de1_reconnect 0}
+} -body {
+    disable_de1_reconnect
+    set disabled $::de1(disable_de1_reconnect)
+    enable_de1_reconnect
+    list $disabled $::de1(disable_de1_reconnect) $::runtime_connect_calls
+} -result {1 0 1}
+
+proc ble {subcommand args} {
+    lappend ::runtime_ble_calls [list $subcommand {*}$args]
+}
+
+test scanner-timeout-1.1 {scanner timeout stops even while the DE1 is disconnected} -setup {
+    set ::runtime_ble_calls {}
+    set ::scanning 1
+    set ::ble_scanner scanner-1
+    set ::de1(device_handle) 0
+} -body {
+    stop_scanner
+    list $::scanning $::runtime_ble_calls
+} -result {0 {{stop scanner-1}}}
+
+proc de1_disconnect_handler handle {
+    lappend ::runtime_de1_disconnects $handle
+}
+proc scale_disconnect_handler handle {
+    lappend ::runtime_scale_disconnects $handle
+}
+
+test stale-disconnect-1.1 {late disconnect events cannot tear down replacement handles} -setup {
+    set ::runtime_ble_calls {}
+    set ::runtime_de1_disconnects {}
+    set ::runtime_scale_disconnects {}
+    array set ::settings {
+        bluetooth_address de1-address
+        scale_bluetooth_address scale-address
+        scale_type test-scale
+    }
+    array set ::de1 {
+        device_handle de1-live
+        scale_device_handle scale-live
+        wrote 1
+    }
+    set ::currently_connecting_de1_handle 0
+    set ::currently_connecting_scale_handle 0
+} -body {
+    de1_ble_handler connection [dict create \
+        state disconnected address de1-address handle de1-old]
+    de1_ble_handler connection [dict create \
+        state disconnected address scale-address handle scale-old]
+    de1_ble_handler connection [dict create \
+        state disconnected address de1-address handle de1-live]
+    de1_ble_handler connection [dict create \
+        state disconnected address scale-address handle scale-live]
+
+    list \
+        $::runtime_ble_calls \
+        $::runtime_de1_disconnects \
+        $::runtime_scale_disconnects
+} -result {{{close de1-old} {close scale-old}} de1-live scale-live}
+
+proc android_specific_stubs {} {}
+source [file join $de1plus_dir machine.tcl]
+
+if {[info commands de1_send_state] ne ""} {
+    rename de1_send_state de1_send_state_real_for_test
+}
+proc de1_send_state {comment state} {
+    lappend ::runtime_state_sends [list $comment $state]
+}
+
+test skip-heating-1.1 {skip-next is not sent while espresso is still heating} -setup {
+    set ::runtime_state_sends {}
+    array set ::de1 {state 4 substate 1}
+    array set ::de1_num_state {4 Espresso}
+    array set ::de1_substate_types {1 heating}
+    set ::de1_state(SkipToNext) 99
+} -body {
+    start_next_step
+    set ::runtime_state_sends
+} -result {}
+
+if {[info commands de1_send_pre_maintenance_profile] ne ""} {
+    rename de1_send_pre_maintenance_profile \
+        de1_send_pre_maintenance_profile_real_for_test
+}
+proc de1_send_pre_maintenance_profile {} {}
+proc de1_send_shot_frames args {
+    incr ::runtime_profile_restores
+    return 1
+}
+
+test maintenance-cancel-1.1 {cancelling during the warmup delay prevents maintenance from firing} -setup {
+    set ::runtime_state_sends {}
+    set ::runtime_profile_restores 0
+    set ::has_bluetooth 1
+    set ::de1(device_handle) connected
+    set ::de1_state(Clean) 11
+} -body {
+    start_cleaning
+    set timer $::pending_maintenance_after_id
+    cancel_pending_maintenance
+    list \
+        [expr {$timer ni [after info]}] \
+        [info exists ::pending_maintenance_after_id] \
+        $::runtime_state_sends \
+        $::runtime_profile_restores
+} -result {1 0 {} 1}
+
+test maintenance-disconnect-1.1 {a link drop during maintenance warmup defers normal-profile restoration} -setup {
+    set ::runtime_connect_calls 0
+    set ::runtime_state_sends {}
+    set ::android 1
+    set ::settings(bluetooth_address) configured
+    set ::de1(device_handle) 0
+    set ::pending_maintenance_token 42
+    unset -nocomplain ::de1(pending_profile_restore)
+} -body {
+    run_pending_maintenance 42 clean 11
+    list \
+        [info exists ::de1(pending_profile_restore)] \
+        $::runtime_connect_calls \
+        $::runtime_state_sends
+} -result {1 1 {}}
+
+proc sdltk {subcommand args} {
+    if {$subcommand eq "screensaver"} {
+        return 0
+    }
+    return ""
+}
+proc popup args {}
+proc update_de1_state args {
+    incr ::runtime_local_state_updates
+}
+
+test disconnected-stop-1.1 {a real disconnected stop remains pending instead of faking Idle locally} -setup {
+    set ::runtime_connect_calls 0
+    set ::runtime_local_state_updates 0
+    set ::android 1
+    set ::settings(bluetooth_address) configured
+    set ::de1(device_handle) 0
+    set ::de1_state(Idle) 2
+    unset -nocomplain ::de1(pending_idle_request)
+} -body {
+    start_idle
+    list \
+        $::runtime_local_state_updates \
+        $::runtime_connect_calls \
+        $::de1(pending_idle_request)
+} -result {0 1 1}
+
+cleanupTests

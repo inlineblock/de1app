@@ -1,0 +1,119 @@
+package require tcltest 2
+namespace import ::tcltest::*
+
+set de1plus_dir [file normalize [file join [file dirname [info script]] ..]]
+
+package provide huddle 1.0
+package provide json 1.0
+package provide de1app 1.0
+
+proc huddle {subcommand args} {
+    switch -- $subcommand {
+        create {
+            return [dict create {*}$args]
+        }
+        list {
+            return $args
+        }
+        append {
+            set object_var [lindex $args 0]
+            upvar 1 $object_var object
+            foreach {key value} [lrange $args 1 end] {
+                dict set object $key $value
+            }
+            return $object
+        }
+        jsondump {
+            return [lindex $args 0]
+        }
+        default {
+            error "unsupported huddle command '$subcommand'"
+        }
+    }
+}
+
+namespace eval ::json {
+    proc json2dict value {return $value}
+}
+namespace eval ::profile {
+    variable current [dict create title Test]
+    proc sync_from_legacy {} {}
+}
+namespace eval ::device::scale {
+    proc format_for_history target {
+        upvar 1 $target legacy_text
+        set legacy_text {}
+        return [list \
+            espresso_start 1.25 \
+            scale_raw_weight {0 3 8} \
+            scale_raw_arrival {0 0.5 1.0}]
+    }
+}
+
+proc ifexists {name {default ""}} {
+    upvar 1 $name value
+    if {[info exists value]} {
+        return $value
+    }
+    return $default
+}
+proc msg args {}
+proc round_to_one_digits value {
+    expr {round(10.0 * $value) / 10.0}
+}
+
+foreach vector {
+    espresso_pressure espresso_pressure_goal
+    espresso_flow espresso_flow_weight espresso_flow_weight_raw espresso_flow_goal
+    espresso_temperature_basket espresso_temperature_mix espresso_temperature_goal
+    espresso_weight espresso_water_dispensed
+    espresso_resistance espresso_resistance_weight espresso_state_change
+} {
+    proc ::$vector {subcommand args} {return {}}
+}
+proc espresso_elapsed {subcommand args} {
+    if {$subcommand eq "length"} {
+        return 2
+    }
+    if {$args eq {end end}} {
+        return 1.2
+    }
+    return {0 1.2}
+}
+
+source [file join $de1plus_dir shot.tcl]
+
+test v2-shot-metadata-1.1 {V2 history retains machine, timers, scale, and fallback weights} -setup {
+    array unset ::settings
+    array set ::settings {
+        espresso_clock 100
+        grinder_dose_weight {}
+        dsv4_bean_weight 18
+        drink_weight 0
+        bean_brand Test
+        bean_type Blend
+        bean_notes {}
+        roast_level medium
+        roast_date {}
+        espresso_enjoyment 0
+        espresso_notes {}
+        drink_tds 0
+        drink_ey 0
+        grinder_model Test
+        grinder_setting 5
+    }
+    array unset ::de1
+    array set ::de1 {machine_marker retained pour_volume 36}
+    array unset ::timers
+    array set ::timers {preinfusion 2.5}
+} -body {
+    set shot [::shot::create]
+    list \
+        [dict get $shot app data machine_state machine_marker] \
+        [dict get $shot timers preinfusion] \
+        [dict get $shot scale espresso_start] \
+        [dict get $shot meta in] \
+        [dict get $shot meta out]
+} -result {retained 2.5 1.25 18 36}
+
+cleanupTests

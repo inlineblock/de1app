@@ -955,9 +955,9 @@ proc update_streamline_status_message {} {
 
 		set num $::de1(substate)
 		set substate_txt $::de1_substate_types($num)
-		set delta_percent [expr {int(100 * ((1.0*[group_head_heater_temperature]) / [setting_espresso_temperature]))}]
-
-		set bars [round_to_integer [expr {1+ ($delta_percent / 5)}]]
+		set delta_percent [bounded_percentage \
+			[group_head_heater_temperature] [setting_espresso_temperature] 100]
+		set bars [bounded_progress_bar_count $delta_percent 20 1]
 
 		if {$::de1(device_handle) == 0} {
 			set red_msg [translate "Wait"]
@@ -1029,6 +1029,8 @@ proc update_streamline_status_message {} {
 		#msg -ERROR "current: [group_head_heater_temperature] / [setting_espresso_temperature]=delta_percent:$delta_percent"
 
 	} else {
+		set final_target 0
+		set current 0
 
 		if {[dui page current] == "espresso" || [dui page current] == "espresso_zoomed" } {
 
@@ -1054,10 +1056,8 @@ proc update_streamline_status_message {} {
 				set current_weight 0
 			}
 
-			set delta_percent 0
-			catch {
-				set delta_percent [expr {int(100 * ((1.0*$current_weight) / $final_target))}]
-			}
+			set delta_percent \
+				[bounded_percentage $current_weight $final_target 0]
 
 			#msg -ERROR "current: $current_weight final_target:$final_target delta_percent:$delta_percent"
 		} elseif {[dui page current] == "hotwaterrinse" || [dui page current] == "hotwaterrinse_zoomed" } {
@@ -1072,10 +1072,7 @@ proc update_streamline_status_message {} {
 				set current 0
 			}
 
-			set delta_percent 0
-			catch {
-				set delta_percent [expr {int(100 * ((1.0*$current) / $final_target))}]
-			}
+			set delta_percent [bounded_percentage $current $final_target 0]
 			#puts "current: $current final_target:$final_target delta_percent:$delta_percent"
 			
 		} elseif {[dui page current] == "steam" || [dui page current] == "steam_zoomed" } {
@@ -1092,10 +1089,7 @@ proc update_streamline_status_message {} {
 				set current 0
 			}
 
-			set delta_percent 0
-			catch {
-				set delta_percent [expr {int(100 * ((1.0*$current) / $final_target))}]
-			}
+			set delta_percent [bounded_percentage $current $final_target 0]
 			#puts "current: $current final_target:$final_target delta_percent:$delta_percent"
 			
 		} elseif {[dui page current] == "water" || [dui page current] == "water_zoomed" } {
@@ -1115,20 +1109,14 @@ proc update_streamline_status_message {} {
 				set current 0
 			}
 
-			set delta_percent 0
-			catch {
-				set delta_percent [expr {int(100 * ((1.0*$current) / $final_target))}]
-			}
+			set delta_percent [bounded_percentage $current $final_target 0]
 			#puts "current: $current final_target:$final_target delta_percent:$delta_percent"
 			
 		}
 
 
 		set width 20
-		set bars [round_to_integer [expr {$delta_percent / $width}]]
-		if {$bars > $width} {
-			set bars $width
-		}
+		set bars [bounded_progress_bar_count $delta_percent $width 0]
 		set bars_grey [expr {$width - $bars}]
 
 		#if {$bars < 16} {
@@ -2471,7 +2459,9 @@ proc save_profile_and_update_de1 { {do_de1_update 1} } {
 
 	set current_title [ifexists ::settings(profile_title)]
 	set ::settings(original_profile_title) $current_title
-	save_profile 0
+	if {![save_profile 0]} {
+		return
+	}
 	
 	set new_title [ifexists ::settings(profile_title)]
 	if {$current_title != $new_title} {
@@ -2583,7 +2573,7 @@ proc streamline_temp_btn { args } {
 			save_profile_and_update_de1_soon
 		}
 	} elseif {$args == "+"} {
-		if {$::settings(espresso_temperature) < 110} {
+		if {$::settings(espresso_temperature) < 105} {
 			#set ::settings(espresso_temperature) [expr {$::settings(espresso_temperature) + 1}]
 			change_espresso_temperature 1
 			flash_button "streamline_plus_temp_btn" $::plus_minus_flash_on_color $::plus_minus_flash_off_color
@@ -2597,7 +2587,7 @@ proc streamline_temp_btn { args } {
 			save_profile_and_update_de1_soon
 		}
 	} elseif {$args == "++"} {
-		if {$::settings(espresso_temperature) < 110} {
+		if {$::settings(espresso_temperature) < 105} {
 			#set ::settings(espresso_temperature) [expr {$::settings(espresso_temperature) + 1}]
 			change_espresso_temperature 0.5
 			flash_button "streamline_plus_temp_btn" $::plus_minus_flash_on_color $::plus_minus_flash_off_color
@@ -4138,7 +4128,7 @@ proc streamline_adjust_chart_x_axis_scheduled {} {
 		streamline_adjust_chart_x_axis
 	}
 
-	after 1000 streamline_adjust_chart_x_axis
+	after 1000 streamline_adjust_chart_x_axis_scheduled
 }
 
 streamline_adjust_chart_x_axis_scheduled
@@ -4576,7 +4566,7 @@ proc update_data_card { arrname settingsarr } {
 			# no label
 			set ::streamline_extraction_temp ""
 		} elseif {[round_to_integer $::streamline_extraction_temp_low] == [round_to_integer $::streamline_extraction_temp_high]} {
-			set ::streamline_extraction_temp [string tolower [round_to_integer $::streamline_extraction_temp_high]
+			set ::streamline_extraction_temp [string tolower [round_to_integer $::streamline_extraction_temp_high]]
 		} else {
 			set ::streamline_extraction_temp "[string tolower [round_to_integer $::streamline_extraction_temp_low]]$arrow[round_to_integer $::streamline_extraction_temp_high]"
 		}
@@ -4606,10 +4596,10 @@ proc update_data_card { arrname settingsarr } {
 		if {$::streamline_extraction_temp_end == 0} {
 			# no label
 			set ::streamline_extraction_temp ""
-		} elseif {[round_to_integer $::streamline_extraction_temp_end] == [round_to_integer $::streamline_extraction_temp_end]} {
+		} elseif {[round_to_integer $::streamline_extraction_temp_start] == [round_to_integer $::streamline_extraction_temp_end]} {
 			set ::streamline_extraction_temp [round_to_integer $::streamline_extraction_temp_end]
 		} else {
-			set ::streamline_extraction_temp "[string tolower [round_to_integer $::streamline_extraction_temp_end]]$arrow[round_to_integer $::streamline_extraction_temp_end]"
+			set ::streamline_extraction_temp "[string tolower [round_to_integer $::streamline_extraction_temp_start]]$arrow[round_to_integer $::streamline_extraction_temp_end]"
 		}
 
 
@@ -5180,4 +5170,3 @@ streamline_load_currently_selected_history_shot
 dui theme set default
 add_de1_button "saver" {say [translate {awake}] $::settings(sound_button_out); set_next_page off $::off_page; page_show off; start_idle; de1_send_waterlevel_settings;} 0 0 2560 1600 "buttonnativepress"
 add_de1_button "descaling cleaning" {say [translate {awake}] $::settings(sound_button_out); set_next_page off $::off_page; page_show off; start_idle; de1_send_waterlevel_settings;} 0 0 2560 1600 "buttonnativepress"
-

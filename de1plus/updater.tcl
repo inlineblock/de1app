@@ -231,6 +231,36 @@ proc write_file {filename data} {
     return $success
 }
 
+proc write_file_atomic {filename data} {
+    set success 0
+    set channel ""
+    set tempfile "${filename}.tmp.[pid].[clock clicks]"
+
+    set errcode [catch {
+        set channel [open $tempfile {WRONLY CREAT EXCL}]
+        fconfigure $channel -buffersize 1000000 -translation {lf lf}
+        puts $channel $data
+        flush $channel
+        close $channel
+        set channel ""
+        file rename -force $tempfile $filename
+        set success 1
+    }]
+
+    if {$channel ne ""} {
+        catch {close $channel}
+    }
+    if {[file exists $tempfile]} {
+        catch {file delete $tempfile}
+    }
+    if {$errcode != 0} {
+        catch {
+            msg -ERROR "write_file_atomic '$filename' $::errorInfo"
+        }
+    }
+    return $success
+}
+
 proc percent20encode {in} {
     set out $in
     regsub -all " " $out "%20" out
@@ -1160,7 +1190,7 @@ proc save_array_to_file {arrname fn} {
         set v $item($k)
         append toexport2 [subst {[list $k] [list $v]\n}]
     }
-    write_file $fn $toexport2
+    write_file_atomic $fn $toexport2
 }
 
 proc settings_filename {} {

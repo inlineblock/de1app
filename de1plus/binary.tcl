@@ -517,8 +517,20 @@ proc convert_float_to_U8P4 {in} {
 }
 
 proc convert_float_to_U8P1 {in} {
-	if {$in > 128} {
-		set in 128
+	if {[catch {
+		set in [expr {double($in)}]
+		set rendered [format %.17g $in]
+		if {[string match -nocase "*nan*" $rendered]} {
+			error "NaN is not a valid U8P1 value"
+		}
+		if {$in < 0} {
+			set in 0
+		}
+		if {$in > 127.5} {
+			set in 127.5
+		}
+	}]} {
+		set in 0
 	}
 	return [expr {round($in * 2)}]
 }
@@ -871,13 +883,28 @@ proc de1_packed_shot {shot_list} {
 
 	array set profile $shot_list
 
+	set validation [::profile::validate_advanced_shot $profile(advanced_shot)]
+	if {![dict get $validation valid]} {
+		error [dict get $validation message]
+	}
+
 	# for now, we are defaulting to IgnoreLimit as our starting flag, because we are not setting constraints of max pressure or max flow
 	set frame_names ""
 	set extension_frames ""
 
 	set this_profile $profile(advanced_shot)
 
-	if {[ifexists ::settings(insert_preinfusion_pause)] == 1} {
+	set insert_preinfusion_pause 0
+	set profile_type [ifexists profile(settings_profile_type)]
+	if {($profile_type eq "settings_2a" || $profile_type eq "settings_2b") &&
+			[ifexists ::settings(insert_preinfusion_pause)] == 1} {
+		set insert_preinfusion_pause 1
+	}
+
+	if {$insert_preinfusion_pause} {
+		if {[llength $this_profile] >= 20} {
+			error "Slow-start preinfusion requires a basic profile with at most 19 generated steps."
+		}
 
 		msg -DEBUG "Prefixing profile with a 2 seconds slow start preinfusion pause"
 
@@ -988,12 +1015,18 @@ proc de1_packed_shot {shot_list} {
 	
 	# advanced shots can define when to start counting pour
 	set NumberOfPreinfuseFrames [ifexists profile(final_desired_shot_volume_advanced_count_start)]
-	if {$NumberOfPreinfuseFrames == ""} {
+	if {![string is integer -strict $NumberOfPreinfuseFrames]} {
 		set NumberOfPreinfuseFrames 0
 	}
 
-	if {[ifexists ::setting(insert_preinfusion_pause)] == 1} {
+	if {$insert_preinfusion_pause} {
 		incr NumberOfPreinfuseFrames
+	}
+	if {$NumberOfPreinfuseFrames < 0} {
+		set NumberOfPreinfuseFrames 0
+	}
+	if {$NumberOfPreinfuseFrames > $cnt} {
+		set NumberOfPreinfuseFrames $cnt
 	}
 	set hdr(NumberOfPreinfuseFrames) $NumberOfPreinfuseFrames
 
