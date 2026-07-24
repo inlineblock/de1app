@@ -272,10 +272,17 @@ proc replay_pending_safety_requests {} {
 	}
 
 	set pending_idle [expr {[ifexists ::de1(pending_idle_request)] == 1}]
+	set pending_sleep [expr {[ifexists ::de1(pending_sleep_request)] == 1}]
 	set pending_profile [expr {
 		[ifexists ::de1(pending_profile_restore)] == 1
 	}]
-	if {!$pending_idle && !$pending_profile} {
+	if {$pending_idle && $pending_sleep} {
+		# A wake/Idle request is the safer winner if stale state somehow leaves
+		# both flags set. Normal callers make them mutually exclusive.
+		unset -nocomplain ::de1(pending_sleep_request)
+		set pending_sleep 0
+	}
+	if {!$pending_idle && !$pending_sleep && !$pending_profile} {
 		return 0
 	}
 	if {$::de1(device_handle) == 0} {
@@ -287,16 +294,21 @@ proc replay_pending_safety_requests {} {
 		return 0
 	}
 
-	set replayed_idle 0
+	set replayed_state 0
 	if {$pending_idle &&
 			[de1_send_state "go idle after reconnect" $::de1_state(Idle)]} {
 		unset -nocomplain ::de1(pending_idle_request)
-		set replayed_idle 1
+		set replayed_state 1
+	} elseif {$pending_sleep &&
+			[de1_send_state \
+				"go to sleep after reconnect" $::de1_state(Sleep)]} {
+		unset -nocomplain ::de1(pending_sleep_request)
+		set replayed_state 1
 	}
 	if {$pending_profile && [de1_send_shot_frames]} {
 		unset -nocomplain ::de1(pending_profile_restore)
 	}
-	return $replayed_idle
+	return $replayed_state
 }
 
 proc de1_connect_handler { handle address name} {
@@ -314,9 +326,15 @@ proc de1_connect_handler { handle address name} {
 
 	set had_pending_idle \
 		[expr {[ifexists ::de1(pending_idle_request)] == 1}]
+	set had_pending_sleep \
+		[expr {[ifexists ::de1(pending_sleep_request)] == 1}]
 	if {$had_pending_idle} {
 		::comms::msg -NOTICE \
 			"Replaying the Idle request that could not be sent while disconnected"
+	}
+	if {$had_pending_sleep} {
+		::comms::msg -NOTICE \
+			"Replaying the Sleep request that could not be sent while disconnected"
 	}
 	if {[ifexists ::de1(pending_profile_restore)] == 1} {
 		::comms::msg -NOTICE \
@@ -344,7 +362,7 @@ proc de1_connect_handler { handle address name} {
 			if {[info exists ::de1(first_connection_was_made)] != 1} {
 				# on app startup, wake the machine up
 				set ::de1(first_connection_was_made) 1
-				if {!$had_pending_idle} {
+				if {!$had_pending_idle && !$had_pending_sleep} {
 					start_idle
 				}
 			}

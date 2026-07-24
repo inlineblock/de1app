@@ -948,11 +948,6 @@ proc resized_filename {infile} {
 
 proc change_screen_saver_img {} {
 
-	if {[llength [ifexists ::saver_files_cache]] == 1} {
-		# no need to change the background screen saver image if it's only 1
-		return
-	}
-
 	#if {$::de1(current_context) == "saver"} {
 		#catch {
 			# image delete is not needed, as Tk silently replaces the existing image if the object has the same name
@@ -960,23 +955,33 @@ proc change_screen_saver_img {} {
 		#}
 
 		set fn [random_saver_file]
+		set attempts_remaining \
+			[expr {max(1, [llength [ifexists ::saver_files_cache]])}]
+		set image_changed 0
+		while {$fn ne "" && $attempts_remaining > 0} {
+			incr attempts_remaining -1
+			if {![catch {
+				# this can happen during an upgrade
+				image create photo saver -file $fn
+			} err]} {
+				set image_changed 1
+				break
+			}
 
-		set err ""
-		set errcode [catch {
-			# this can happen during an upgrade
-			image create photo saver -file $fn
-			
-			# BUG FIX: this was causing a new canvas item to be created each time a screen saver object was created
-			# switching to itemconfigure instead
-			# .can create image {0 0} -anchor nw -image saver  -tag saver -state hidden
-
-			#.can itemconfigure -anchor nw -image saver  -tag saver -state hidden
-			#.can lower saver
-		} err]
-
-		if {$errcode != 0} {
-
-			error $err
+			msg -WARNING \
+				"Skipping unreadable screen saver image '[file tail $fn]': $err"
+			if {[info exists ::saver_files_cache]} {
+				set failed_index \
+					[lsearch -exact $::saver_files_cache $fn]
+				if {$failed_index >= 0} {
+					set ::saver_files_cache [lreplace \
+						$::saver_files_cache $failed_index $failed_index]
+				}
+			}
+			if {[llength [ifexists ::saver_files_cache]] == 0} {
+				break
+			}
+			set fn [random_saver_file]
 		}
 		#update
 	#}
@@ -992,6 +997,7 @@ proc change_screen_saver_img {} {
 	}
 	#set ::change_screen_saver_image_handle [after 1 change_screen_saver_img]
 	#set ::change_screen_saver_image_handle [after 100 change_screen_saver_img]
+	return $image_changed
 }
 
 proc update_chart {} {

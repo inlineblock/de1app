@@ -1225,13 +1225,28 @@ proc complete_start_sleep {} {
 		set_fan_temperature_threshold 0
 	}
 
-	change_screen_saver_img
+	if {[catch {change_screen_saver_img} saver_error]} {
+		msg -WARNING \
+			"Could not refresh the screen saver image; continuing to Sleep: $saver_error"
+	}
 	stop_screen_saver_timer
 
 	#de1_cause_refill_now_if_level_low
 
 	msg -NOTICE "Tell DE1 to start to go to SLEEP (only send when idle)"
-	de1_send_state "go to sleep" $::de1_state(Sleep)
+	unset -nocomplain ::de1(pending_idle_request)
+	if {[de1_send_state "go to sleep" $::de1_state(Sleep)]} {
+		unset -nocomplain ::de1(pending_sleep_request)
+	} elseif {$::has_bluetooth} {
+		set ::de1(pending_sleep_request) 1
+		msg -WARNING \
+			"Could not send Sleep while disconnected; reconnecting to retry it"
+		if {$::de1(device_handle) == 0} {
+			ble_connect_to_de1
+		} else {
+			replay_pending_safety_requests
+		}
+	}
 
 	if {$::de1(scale_device_handle) != 0} {
 
@@ -1260,6 +1275,7 @@ proc cancel_pending_sleep {} {
 		catch {after cancel $::start_sleep_after_id}
 		unset -nocomplain ::start_sleep_after_id
 	}
+	unset -nocomplain ::de1(pending_sleep_request)
 }
 
 proc start_sleep {} {
@@ -1285,6 +1301,10 @@ proc start_sleep {} {
 		delay_screen_saver
 		return
 	}
+
+	# Sleep is now the newest user intent. Clear a disconnected Idle replay
+	# before yielding to Tk so it cannot race ahead of complete_start_sleep.
+	unset -nocomplain ::de1(pending_idle_request)
 
 	# app_exit relies on the machine reaching Sleep before saver_page_onload
 	# closes Bluetooth and terminates the process. Preserve that ordering there.

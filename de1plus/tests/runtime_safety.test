@@ -32,6 +32,30 @@ proc random_pick values {
     return [lindex $values 0]
 }
 
+proc read_runtime_test_source relative_path {
+    set channel [open [file join $::de1plus_dir $relative_path] rb]
+    set contents [read $channel]
+    close $channel
+    return $contents
+}
+
+proc load_runtime_test_proc {relative_path proc_name} {
+    set source_text [read_runtime_test_source $relative_path]
+    set start [string first "proc $proc_name" $source_text]
+    if {$start < 0} {
+        error "Could not find proc $proc_name in $relative_path"
+    }
+    set command ""
+    foreach line [split [string range $source_text $start end] \n] {
+        append command $line \n
+        if {[info complete $command]} {
+            uplevel #0 $command
+            return
+        }
+    }
+    error "Incomplete proc $proc_name in $relative_path"
+}
+
 source [file join $de1plus_dir updater.tcl]
 if {![llength [info commands ::sha2::sha256]]} {
     rename calc_sha calc_sha_real_for_test
@@ -529,6 +553,7 @@ proc stop_screen_saver_timer {} {
 }
 proc de1_send_state {comment state} {
     lappend ::runtime_sleep_events [list state $comment $state]
+    return [ifexists ::runtime_state_send_result 1]
 }
 proc scale_disable_lcd {} {
     lappend ::runtime_sleep_events scale-lcd
@@ -555,10 +580,17 @@ proc reset_sleep_test_state {} {
     unset -nocomplain ::exit_app_on_sleep
     unset -nocomplain ::app_updating
     unset -nocomplain ::de1(in_fw_update_mode)
+    unset -nocomplain ::de1(pending_idle_request)
+    unset -nocomplain ::de1(pending_sleep_request)
+    unset -nocomplain ::de1(pending_safety_replay_after_id)
     unset -nocomplain ::pending_maintenance_after_id
     set ::runtime_sleep_events {}
+    set ::runtime_state_send_result 1
+    set ::runtime_connect_calls 0
     set ::has_bluetooth 1
+    set ::android 1
     set ::de1(current_context) off
+    set ::de1(device_handle) de1-1
     set ::de1(currently_updating_firmware) 0
     set ::de1(scale_device_handle) scale-1
     set ::de1_state(Sleep) 0
@@ -616,5 +648,285 @@ test sleep-transition-1.4 {app exit preserves machine-sleep-before-Bluetooth-clo
 } -cleanup {
     reset_sleep_test_state
 } -result {-1 {saver-image stop-saver-timer {state {go to sleep} 0} scale-lcd {enqueue {SCALE: decentscale : disconnect} {after 1000 scale_disconnect_now} 0} {popup {Disconnecting from scale}}} 0}
+
+test sleep-transition-1.5 {
+    a failed disconnected Sleep send remains pending and starts reconnecting
+} -setup {
+    reset_sleep_test_state
+    set ::de1(device_handle) 0
+    set ::de1(scale_device_handle) 0
+    set ::runtime_state_send_result 0
+} -body {
+    start_sleep
+    run_pending_sleep_completion
+    list \
+        $::de1(current_context) \
+        [ifexists ::de1(pending_sleep_request) 0] \
+        $::runtime_connect_calls
+} -cleanup {
+    reset_sleep_test_state
+} -result {saver 1 1}
+
+test sleep-transition-1.6 {
+    a wake request cancels a disconnected pending Sleep request
+} -setup {
+    reset_sleep_test_state
+    set ::de1(pending_sleep_request) 1
+    set ::de1(device_handle) 0
+} -body {
+    start_idle
+    list \
+        [info exists ::de1(pending_sleep_request)] \
+        [ifexists ::de1(pending_idle_request) 0]
+} -cleanup {
+    reset_sleep_test_state
+} -result {0 1}
+
+load_runtime_test_proc de1_comms.tcl replay_pending_safety_requests
+
+test sleep-transition-1.7 {
+    reconnect replays Sleep once after service discovery and clears it
+} -setup {
+    reset_sleep_test_state
+    set ::de1(device_handle) de1-1
+    set ::de1(suuid) service-uuid
+    set ::sinstance(service-uuid) service-instance
+    set ::de1(pending_sleep_request) 1
+    set ::runtime_state_send_result 1
+} -body {
+    set first [replay_pending_safety_requests]
+    set second [replay_pending_safety_requests]
+    list \
+        $first \
+        $second \
+        [info exists ::de1(pending_sleep_request)] \
+        [lsearch -all -glob $::runtime_sleep_events \
+            {state {go to sleep after reconnect} *}]
+} -cleanup {
+    unset -nocomplain ::sinstance(service-uuid)
+    reset_sleep_test_state
+} -result {1 0 0 0}
+
+test sleep-transition-1.7a {
+    pending Sleep waits for service discovery before replaying exactly once
+} -setup {
+    reset_sleep_test_state
+    set ::de1(device_handle) de1-1
+    set ::de1(suuid) service-uuid
+    unset -nocomplain ::sinstance(service-uuid)
+    set ::de1(pending_sleep_request) 1
+    set ::runtime_state_send_result 1
+} -body {
+    set before_service [replay_pending_safety_requests]
+    set wait_scheduled [expr {
+        [info exists ::de1(pending_safety_replay_after_id)] &&
+        $::de1(pending_safety_replay_after_id) in [after info]
+    }]
+    set events_before_service $::runtime_sleep_events
+    set ::sinstance(service-uuid) service-instance
+    set after_service [replay_pending_safety_requests]
+    list \
+        $before_service \
+        $wait_scheduled \
+        $events_before_service \
+        $after_service \
+        [info exists ::de1(pending_sleep_request)] \
+        [lsearch -all -glob $::runtime_sleep_events \
+            {state {go to sleep after reconnect} *}]
+} -cleanup {
+    unset -nocomplain ::sinstance(service-uuid)
+    reset_sleep_test_state
+} -result {0 1 {} 1 0 0}
+
+test sleep-transition-1.8 {
+    a newer Sleep request supersedes an older disconnected Idle request
+} -setup {
+    reset_sleep_test_state
+    set ::de1(device_handle) 0
+    set ::de1(scale_device_handle) 0
+    set ::de1(pending_idle_request) 1
+    set ::runtime_state_send_result 0
+} -body {
+    complete_start_sleep
+    list \
+        [info exists ::de1(pending_idle_request)] \
+        [ifexists ::de1(pending_sleep_request) 0]
+} -cleanup {
+    reset_sleep_test_state
+} -result {0 1}
+
+test sleep-transition-1.8a {
+    requesting Sleep cancels an older pending Idle before deferred completion
+} -setup {
+    reset_sleep_test_state
+    set ::de1(pending_idle_request) 1
+} -body {
+    start_sleep
+    list \
+        [info exists ::de1(pending_idle_request)] \
+        [info exists ::start_sleep_after_id]
+} -cleanup {
+    reset_sleep_test_state
+} -result {0 1}
+
+test sleep-transition-1.9 {
+    a saver refresh error cannot prevent the machine Sleep request
+} -setup {
+    reset_sleep_test_state
+    set ::de1(scale_device_handle) 0
+    rename change_screen_saver_img change_screen_saver_img_runtime_stub
+    proc change_screen_saver_img {} {
+        error "injected corrupt saver"
+    }
+} -body {
+    set code [catch {complete_start_sleep}]
+    list \
+        $code \
+        [expr {[lsearch -glob $::runtime_sleep_events \
+            {state {go to sleep} *}] >= 0}]
+} -cleanup {
+    rename change_screen_saver_img {}
+    rename change_screen_saver_img_runtime_stub change_screen_saver_img
+    reset_sleep_test_state
+} -result {0 1}
+
+load_runtime_test_proc de1_comms.tcl de1_connect_handler
+namespace eval ::comms {
+    proc msg args {}
+}
+proc append_to_de1_list args {}
+proc de1_enable_mmr_notifications {} {}
+proc de1_enable_temp_notifications {} {}
+proc read_de1_state {} {}
+proc read_de1_version {} {}
+
+test sleep-transition-1.10 {
+    first connection does not auto-wake over a pending Sleep request
+} -setup {
+    reset_sleep_test_state
+    set ::successful_de1_connection_count 0
+    set ::failed_attempt_count_connecting_to_de1 1
+    set ::currently_connecting_de1_handle pending-handle
+    set ::settings(scale_bluetooth_address) {}
+    set ::de1(suuid) service-uuid
+    set ::de1(pending_sleep_request) 1
+    unset -nocomplain ::de1(first_connection_was_made)
+    unset -nocomplain ::sinstance(service-uuid)
+    set ::runtime_auto_idle_calls 0
+    rename start_idle start_idle_runtime_real
+    proc start_idle {} {
+        incr ::runtime_auto_idle_calls
+    }
+} -body {
+    de1_connect_handler de1-1 address name
+    list \
+        $::runtime_auto_idle_calls \
+        [ifexists ::de1(pending_sleep_request) 0] \
+        [expr {
+            [info exists ::de1(pending_safety_replay_after_id)] &&
+            $::de1(pending_safety_replay_after_id) in [after info]
+        }]
+} -cleanup {
+    rename start_idle {}
+    rename start_idle_runtime_real start_idle
+    reset_sleep_test_state
+    unset -nocomplain ::de1(first_connection_was_made)
+    unset -nocomplain ::runtime_auto_idle_calls
+} -result {0 1 1}
+
+rename change_screen_saver_img change_screen_saver_img_runtime_stub
+load_runtime_test_proc gui.tcl change_screen_saver_img
+rename random_saver_file random_saver_file_runtime_real
+proc random_saver_file {} {
+    lappend ::runtime_saver_attempts [lindex $::saver_files_cache 0]
+    return [lindex $::saver_files_cache 0]
+}
+proc image {args} {
+    set filename [lindex $args end]
+    if {[string match "*corrupt*" $filename]} {
+        error "could not decode image"
+    }
+    return saver
+}
+
+test corrupt-saver-fallback-1.1 {
+    a corrupt saver is skipped in memory and rotation continues with a fallback
+} -setup {
+    set ::runtime_saver_attempts {}
+    set ::runtime_corrupt_file [makeFile corrupt corrupt.jpg]
+    set ::runtime_valid_file [makeFile valid valid.jpg]
+    set ::saver_files_cache \
+        [list $::runtime_corrupt_file $::runtime_valid_file]
+    set ::settings(screen_saver_change_interval) 1
+    unset -nocomplain ::change_screen_saver_image_handle
+} -body {
+    set code [catch {change_screen_saver_img}]
+    set scheduled [expr {
+        [info exists ::change_screen_saver_image_handle] &&
+        $::change_screen_saver_image_handle in [after info]
+    }]
+    list \
+        $code \
+        [expr {$::runtime_saver_attempts eq [list \
+            $::runtime_corrupt_file $::runtime_valid_file]}] \
+        [expr {$::saver_files_cache eq [list $::runtime_valid_file]}] \
+        [file exists $::runtime_corrupt_file] \
+        [file exists $::runtime_valid_file] \
+        $scheduled
+} -cleanup {
+    if {[info exists ::change_screen_saver_image_handle]} {
+        after cancel $::change_screen_saver_image_handle
+        unset ::change_screen_saver_image_handle
+    }
+    unset -nocomplain ::runtime_saver_attempts
+    unset -nocomplain ::saver_files_cache
+    removeFile $::runtime_corrupt_file
+    removeFile $::runtime_valid_file
+    unset -nocomplain ::runtime_corrupt_file
+    unset -nocomplain ::runtime_valid_file
+} -result {0 1 1 1 1 1}
+
+test corrupt-saver-fallback-1.2 {
+    all corrupt savers leave the current image alone and keep rotation alive
+} -setup {
+    set ::runtime_saver_attempts {}
+    set ::runtime_corrupt_one [makeFile corrupt corrupt-one.jpg]
+    set ::runtime_corrupt_two [makeFile corrupt corrupt-two.jpg]
+    set ::saver_files_cache \
+        [list $::runtime_corrupt_one $::runtime_corrupt_two]
+    set ::settings(screen_saver_change_interval) 1
+    unset -nocomplain ::change_screen_saver_image_handle
+} -body {
+    set code [catch {change_screen_saver_img}]
+    set scheduled [expr {
+        [info exists ::change_screen_saver_image_handle] &&
+        $::change_screen_saver_image_handle in [after info]
+    }]
+    list \
+        $code \
+        [expr {$::runtime_saver_attempts eq [list \
+            $::runtime_corrupt_one $::runtime_corrupt_two]}] \
+        [llength $::saver_files_cache] \
+        [file exists $::runtime_corrupt_one] \
+        [file exists $::runtime_corrupt_two] \
+        $scheduled
+} -cleanup {
+    if {[info exists ::change_screen_saver_image_handle]} {
+        after cancel $::change_screen_saver_image_handle
+        unset ::change_screen_saver_image_handle
+    }
+    unset -nocomplain ::runtime_saver_attempts
+    unset -nocomplain ::saver_files_cache
+    removeFile $::runtime_corrupt_one
+    removeFile $::runtime_corrupt_two
+    unset -nocomplain ::runtime_corrupt_one
+    unset -nocomplain ::runtime_corrupt_two
+} -result {0 1 0 1 1 1}
+
+rename change_screen_saver_img {}
+rename change_screen_saver_img_runtime_stub change_screen_saver_img
+rename random_saver_file {}
+rename random_saver_file_runtime_real random_saver_file
+rename image {}
 
 cleanupTests
